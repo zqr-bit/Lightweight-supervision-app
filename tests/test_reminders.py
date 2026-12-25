@@ -129,10 +129,16 @@ def test_dispatch_mock_sends_and_writes_log(conn):
     # 本地模拟消息日志：每发送一条写一行 JSON
     lines = config.MESSAGE_LOG_PATH.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
-    rec = json.loads(lines[0])
+    recs = [json.loads(l) for l in lines]
+    rec = recs[0]
     assert rec["simulated"] is True and rec["kind"] == "remind_regular" and rec["task_id"] == tid
-    assert rec["link"].endswith(f"/tasks/{tid}")
-    assert {json.loads(l)["userid"] for l in lines} == {"wangfang", "liqiang"}
+    by_user = {r["userid"]: r for r in recs}
+    assert set(by_user) == {"wangfang", "liqiang"}
+    # 推进中：经办人落到填写页，审核人仍看详情（指定/跟进不在审核页）
+    assert by_user["wangfang"]["link"].endswith(f"/tasks/{tid}/fill?mode=progress")
+    assert by_user["liqiang"]["link"].endswith(f"/tasks/{tid}")
+    assert by_user["wangfang"]["link"] in by_user["wangfang"]["content"]
+    assert by_user["liqiang"]["link"] in by_user["liqiang"]["content"]
 
     # 已发送的不再重复发送
     assert jobs.dispatch_pending(conn, now=dt(2026, 11, 10, 10, 30)) == {

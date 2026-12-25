@@ -27,7 +27,7 @@ MESSAGE_LOG_PATH = DATA_DIR / "message_log.jsonl"
 # 内置示例纪要与导出目录
 SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", str(BASE_DIR / "samples")))
 
-# 应用对外地址（用于拼出企微消息里的事项详情链接）
+# 应用对外地址（用于拼出消息里的填写 / 审核 / 统计落地链接）
 BASE_URL = os.environ.get("APP_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 # 会话
