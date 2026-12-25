@@ -40,13 +40,26 @@ ACTION_KEYWORDS = (
 )
 
 _NUM_ITEM_RE = re.compile(
-    r"^\s*(?:\d{1,2}\s*[\.、．\)]|[（(]\s*\d{1,2}\s*[）)]|[一二三四五六七八九十]+\s*[、.．]|[-•●·*]\s*)\s*(.+?)\s*$"
+    r"^\s*(?:\d{1,2}\s*[\.、．\)]|[（(]\s*\d{1,2}\s*[）)]|[-•●·*]\s*)\s*(.+?)\s*$"
 )
 _HEADING_RE = re.compile(r"^\s*(?:[一二三四五六七八九十]+[、.．]|第[一二三四五六七八九十]+[部分章节])\s*\S{0,20}$")
+_CN_SECTION_RE = re.compile(r"^\s*[一二三四五六七八九十]+[、.．]\s*\S+")
+_CN_SUBSECTION_RE = re.compile(r"^\s*[（(][一二三四五六七八九十]+[）)]\s*\S+")
+_PAGE_MARK_RE = re.compile(r"^\s*[-–—]?\s*\d{1,3}\s*[-–—]?\s*$")
 _DATE_CN_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_DATE_CN_DUE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(?:前|之前)")
 _DATE_ISO_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 _MD_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _MONTH_END_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*底")
+_ASSIGN_RE = re.compile(r"(牵头|主办|主责|负责)")
+_OWNER_HOST_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})主办")
+_OWNER_DUTY_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})(?:负责|主责)")
+_OWNER_LEAD_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})牵头")
+_HELPER_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})(?:协办|配合|协同|协助)")
+_SKIP_LINE_RE = re.compile(r"^(?:（本页无正文）|\(本页无正文\)|会议出席人员：?|记录：.*)$")
+_NAME_LIST_RE = re.compile(r"^[\u4e00-\u9fff]{1,4}(?:、[\u4e00-\u9fff]{1,4}){2,}[\u4e00-\u9fff、]*$")
+_STOP_SECTION_RE = re.compile(r"^(?:会议出席人员|出席人员|记录)[:：]?")
+_UNIT_SUFFIX_RE = re.compile(r"(部|公司|中心|组|单位|分公司)$")
 
 
 # ---------------------------------------------------------------------------
@@ -140,9 +153,16 @@ def _first_date_in(text: str) -> date | None:
 
 def parse_deadline(text: str, meeting_date: date | None) -> date | None:
     """从待办句中解析“X 年 X 月 X 日前”“X 月 X 日前”“X 月底前”等截止日期。"""
-    m = _DATE_CN_RE.search(text) or _DATE_ISO_RE.search(text)
+    m = _DATE_CN_DUE_RE.search(text)
     if m:
-        return _valid(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        due = _valid(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if due and due != meeting_date:
+            return due
+    m = _DATE_ISO_RE.search(text)
+    if m and ("前" in text[m.end(): m.end() + 3] or "截止" in text):
+        due = _valid(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if due and due != meeting_date:
+            return due
     base_year = meeting_date.year if meeting_date else date.today().year
     base_month = meeting_date.month if meeting_date else 12
     m = _MD_RE.search(text)
@@ -151,7 +171,10 @@ def parse_deadline(text: str, meeting_date: date | None) -> date | None:
         if not 1 <= month <= 12:
             return None
         year = base_year + 1 if month < base_month else base_year
-        return _valid(year, month, day)
+        due = _valid(year, month, day)
+        if due and due != meeting_date:
+            return due
+        return None
     m = _MONTH_END_RE.search(text)
     if m:
         month = int(m.group(1))
@@ -192,19 +215,79 @@ def _find_depts(text: str, lookup: list[tuple[str, int, str]]) -> list[dict]:
     return hits
 
 
-def detect_owner_helpers(text: str, hits: list[dict], dept_by_id: dict[int, dict]) -> tuple[int | None, list[int]]:
+def _match_dept_name(name: str, lookup: list[tuple[str, int, str]]) -> int | None:
+    name = (name or "").strip()
+    if not name:
+        return None
+    for alias, dept_id, std in lookup:
+        if name == alias or name == std or name.endswith(alias):
+            return dept_id
+    return None
+
+
+def _clean_unit_name(name: str) -> str:
+    name = (name or "").strip(" ，,。；;：:、")
+    name = re.sub(r"^(?:由|请|由请)", "", name)
+    return name.strip()
+
+
+def parse_responsible_units(text: str) -> tuple[str | None, list[str]]:
+    """从“X 主办 / X 负责 / X 牵头、Y 协办”句式取出责任单位名称。"""
+    owner_name: str | None = None
+    helpers: list[str] = []
+    host = _OWNER_HOST_RE.search(text)
+    if host:
+        owner_name = _clean_unit_name(host.group(1))
+    if not owner_name:
+        duty = _OWNER_DUTY_RE.search(text)
+        if duty:
+            owner_name = _clean_unit_name(duty.group(1))
+    if not owner_name:
+        lead = _OWNER_LEAD_RE.search(text)
+        if lead:
+            lead_name = _clean_unit_name(lead.group(1))
+            if _UNIT_SUFFIX_RE.search(lead_name):
+                owner_name = lead_name
+    for m in _HELPER_RE.finditer(text):
+        helper = _clean_unit_name(m.group(1))
+        if helper and helper != owner_name and helper not in helpers:
+            helpers.append(helper)
+    return owner_name, helpers
+
+
+def detect_owner_helpers(
+    text: str,
+    hits: list[dict],
+    dept_by_id: dict[int, dict],
+    lookup: list[tuple[str, int, str]] | None = None,
+) -> tuple[int | None, list[int]]:
     """按分句判断主协办：X 牵头/负责 → 主办；X 配合/协办/协同 → 协办。"""
+    lookup = lookup or []
+    owner_name, helper_names = parse_responsible_units(text)
+    owner_id = _match_dept_name(owner_name, lookup) if owner_name else None
+    helpers: list[int] = []
+    for helper_name in helper_names:
+        hid = _match_dept_name(helper_name, lookup)
+        if hid:
+            helpers.append(hid)
+
+    if owner_name:
+        # 已识别出主办单位时，即使该单位不在组织库，也不把协办部门误作主办。
+        uniq_helpers = []
+        for hid in helpers:
+            if hid != owner_id and hid not in uniq_helpers and hid in dept_by_id:
+                uniq_helpers.append(hid)
+        uniq_helpers.sort(key=lambda d: (dept_by_id[d]["sort"], d))
+        return owner_id, uniq_helpers
+
     if not hits:
         return None, []
-    owner_id: int | None = None
-    helpers: list[int] = []
     clauses = [(m.group(0), m.start(), m.end()) for m in re.finditer(r"[^，,。；;！!]+", text)]
     for clause, cs, ce in clauses:
         clause_hits = [h for h in hits if cs <= h["start"] < ce]
         if not clause_hits:
             continue
         is_owner_kw = any(k in clause for k in ("牵头", "负责", "主办", "主责"))
-        is_helper_kw = any(k in clause for k in ("配合", "协办", "协同", "协助"))
         if is_owner_kw and owner_id is None:
             owner_id = clause_hits[0]["dept_id"]
             helpers.extend(h["dept_id"] for h in clause_hits[1:])
@@ -285,36 +368,116 @@ def _strip_number_prefix(text: str) -> str:
     return text.strip()
 
 
+def _is_page_mark(line: str) -> bool:
+    return bool(_PAGE_MARK_RE.match(line))
+
+
+def _is_heading(line: str) -> bool:
+    if _HEADING_RE.match(line) or _CN_SECTION_RE.match(line) or _CN_SUBSECTION_RE.match(line):
+        return not _ASSIGN_RE.search(line)
+    return False
+
+
+def _is_numbered_item(line: str) -> re.Match[str] | None:
+    if _is_page_mark(line) or _is_heading(line):
+        return None
+    m = _NUM_ITEM_RE.match(line)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    if _is_page_mark(body) or re.fullmatch(r"\d{1,3}", body):
+        return None
+    return m
+
+
+def _normalize_lines(text: str) -> list[tuple[int, str]]:
+    """去掉页码、拼接 PDF 折行，保留原始起始行号。"""
+    raw_lines = text.splitlines()
+    prepared: list[tuple[int, str]] = []
+    for idx, raw in enumerate(raw_lines, start=1):
+        line = raw.strip()
+        if _STOP_SECTION_RE.match(line):
+            break
+        if not line or _is_page_mark(line) or _SKIP_LINE_RE.match(line) or _NAME_LIST_RE.match(line):
+            continue
+        prepared.append((idx, line))
+
+    merged: list[tuple[int, str]] = []
+    for idx, line in prepared:
+        if not merged:
+            merged.append((idx, line))
+            continue
+        prev_idx, prev = merged[-1]
+        prev_incomplete = (not prev.endswith(("。", "；", ";", "！", "？", "："))) and (
+            (not _is_heading(prev)) or prev.endswith(("、", "，", ","))
+        )
+        starts_new = bool(
+            _is_heading(line)
+            or _is_numbered_item(line)
+            or line.endswith("：")
+            or not prev_incomplete
+        )
+        if starts_new:
+            merged.append((idx, line))
+        else:
+            merged[-1] = (prev_idx, prev + line)
+    return merged
+
+
+def _split_compound(sentence: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"[；;]", sentence) if p.strip()]
+    if len(parts) <= 1:
+        return [sentence]
+    if not any(_ASSIGN_RE.search(p) for p in parts[1:]):
+        return [sentence]
+    out: list[str] = []
+    buf = parts[0]
+    for part in parts[1:]:
+        if _ASSIGN_RE.search(part):
+            if buf:
+                out.append(buf)
+            buf = part
+        else:
+            buf = f"{buf}；{part}"
+    if buf:
+        out.append(buf)
+    return out or [sentence]
+
+
 def _split_items(text: str) -> list[tuple[int, str]]:
     """返回 [(起始行号(1-based), 待办句文本)]。"""
-    lines = text.splitlines()
+    lines = _normalize_lines(text)
     items: list[tuple[int, list[str]]] = []
     current: list[str] | None = None
     cur_line = 0
-    for idx, raw in enumerate(lines, start=1):
-        line = raw.strip()
-        if not line:
-            continue
-        m = _NUM_ITEM_RE.match(line)
-        if m:
-            body = m.group(1).strip()
-            if _HEADING_RE.match(line) and len(body) <= 20 and not any(k in body for k in ACTION_KEYWORDS):
-                current = None
-                continue
+    for idx, line in lines:
+        numbered = _is_numbered_item(line)
+        if numbered:
+            body = numbered.group(1).strip()
             current = [body]
             cur_line = idx
             items.append((cur_line, current))
             continue
-        if current is not None and not _HEADING_RE.match(line) and not line.endswith("："):
-            # 折行续写：接到上一条待办
+        if _is_heading(line) or line.endswith("："):
+            current = None
+            continue
+        if _ASSIGN_RE.search(line):
+            current = [line]
+            cur_line = idx
+            items.append((cur_line, current))
+            continue
+        if current is not None:
             current.append(line)
         else:
             current = None
     out: list[tuple[int, str]] = []
     for ln, chunk in items:
         sentence = "".join(chunk).strip()
-        if len(sentence) >= 8:
-            out.append((ln, sentence))
+        if len(sentence) < 8:
+            continue
+        for part in _split_compound(sentence):
+            if len(part) >= 8:
+                out.append((ln, part))
     if out:
         return out
     # 兜底：无编号的纪要，按句筛选含动作词与部门的句子
@@ -353,13 +516,15 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
             continue
         hits = _find_depts(body, lookup)
         has_action = any(k in body for k in ACTION_KEYWORDS)
-        if not hits and not has_action:
+        owner_name, _helper_names = parse_responsible_units(body)
+        has_assignment = bool(owner_name or _ASSIGN_RE.search(body))
+        if not hits and not has_action and not has_assignment:
             continue
-        owner_id, helper_ids = detect_owner_helpers(body, hits, dept_by_id)
+        owner_id, helper_ids = detect_owner_helpers(body, hits, dept_by_id, lookup)
         type_id, type_name = suggest_type(body, source_name, type_ids)
         deadline = parse_deadline(body, meeting_date)
-        # 无责任部门且无截止日期的综述句不作为待办候选
-        if not owner_id and not deadline:
+        # 无责任部门且无截止日期的综述句不作为待办候选；正式纪要中的主办事项仍保留
+        if not owner_id and not deadline and not has_assignment:
             continue
         title = derive_title(body)
         confidence = "high" if (owner_id and deadline and meeting_date) else ("medium" if (owner_id or deadline) else "low")
