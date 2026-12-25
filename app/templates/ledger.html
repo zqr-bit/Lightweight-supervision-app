@@ -31,14 +31,15 @@
     </label>
     <label class="filter-field">
       <span>统计口径</span>
-      <select class="select" name="bucket">
+      <select class="select" name="bucket" id="ledgerBucket">
         <option value="">全部事项</option>
         {% for key, label in bucket_options.items() %}<option value="{{ key }}"{{ ' selected' if f_bucket == key }}>{{ label }}</option>{% endfor %}
       </select>
     </label>
-    <label class="filter-field filter-date">
+    <label class="filter-field filter-date{% if not f_bucket %} is-inactive{% endif %}" id="ledgerAsOfField">
       <span>统计日</span>
-      <input class="input" type="date" name="as_of" value="{{ f_as_of or today_iso }}">
+      <input class="input" type="date" name="as_of" id="ledgerAsOf" value="{{ f_as_of or today_iso }}"{% if not f_bucket %} disabled{% endif %} aria-describedby="ledgerAsOfHint">
+      <span class="filter-hint" id="ledgerAsOfHint">{% if f_bucket %}统计日仅配合统计口径筛选清单。{% else %}未选统计口径时，统计日不改变列表。请先选择口径再改日期。{% endif %}</span>
     </label>
     <div class="filter-actions">
       <button class="btn btn-primary" type="submit">查询</button>
@@ -52,6 +53,10 @@
 <div class="bucket-strip">
   当前清单：<strong>{{ bucket_label }}</strong> · 统计日 {{ f_as_of }}
   <a class="text-link" href="{{ clear_bucket_url }}">清除口径</a>
+</div>
+{% else %}
+<div class="bucket-strip is-muted" id="ledgerAsOfNotice">
+  当前按全部事项列出。统计日只在选择「统计口径」后才会筛选清单。
 </div>
 {% endif %}
 

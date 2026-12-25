@@ -116,6 +116,48 @@
       });
     });
 
+    // 中文文件选择：隐藏原生英文 Choose File，显示已选文件名
+    Array.prototype.forEach.call(document.querySelectorAll('.file-picker'), function (wrap) {
+      var input = wrap.querySelector('input[type="file"]');
+      var nameEl = wrap.querySelector('.file-picker-name');
+      if (!input || !nameEl) return;
+      var emptyText = nameEl.getAttribute('data-empty') || '未选择文件';
+      function syncName() {
+        var files = input.files;
+        if (!files || !files.length) {
+          nameEl.textContent = emptyText;
+          return;
+        }
+        if (files.length === 1) nameEl.textContent = files[0].name;
+        else nameEl.textContent = '已选择 ' + files.length + ' 个文件';
+      }
+      input.addEventListener('change', syncName);
+      syncName();
+    });
+
+    // 台账：未选统计口径时，统计日不改变列表
+    var ledgerBucket = document.getElementById('ledgerBucket');
+    var ledgerAsOf = document.getElementById('ledgerAsOf');
+    var ledgerAsOfField = document.getElementById('ledgerAsOfField');
+    var ledgerAsOfHint = document.getElementById('ledgerAsOfHint');
+    var ledgerAsOfNotice = document.getElementById('ledgerAsOfNotice');
+    function syncLedgerAsOf() {
+      if (!ledgerBucket || !ledgerAsOf) return;
+      var active = !!ledgerBucket.value;
+      ledgerAsOf.disabled = !active;
+      if (ledgerAsOfField) ledgerAsOfField.classList.toggle('is-inactive', !active);
+      if (ledgerAsOfHint) {
+        ledgerAsOfHint.textContent = active
+          ? '统计日仅配合统计口径筛选清单。'
+          : '未选统计口径时，统计日不改变列表。请先选择口径再改日期。';
+      }
+      if (ledgerAsOfNotice) ledgerAsOfNotice.hidden = active;
+    }
+    if (ledgerBucket) {
+      ledgerBucket.addEventListener('change', syncLedgerAsOf);
+      syncLedgerAsOf();
+    }
+
     // 移动端默认折叠首页筛选条
     var homeFilters = document.getElementById('homeFilters');
     if (homeFilters && window.matchMedia && window.matchMedia('(max-width: 820px)').matches) {
