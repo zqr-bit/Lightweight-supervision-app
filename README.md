@@ -160,4 +160,4 @@ bash scripts/duban-deploy-v1.0.0.sh --dry-run
 bash scripts/duban-deploy-v1.0.0.sh
 ```
 
-公网域名和企业微信密钥尚未配置时，`APP_ENV`、`APP_BASE_URL`、`WECOM_*` 保持未设置。企业微信登录要等域名和密钥配好后才可用。
+Linux 安装以 `APP_ENV=prod` 运行，不写入演示数据，并关闭无密码模拟登录。本地开发仍按上文默认 `APP_ENV=dev`。公网域名和企业微信密钥尚未配置时，`APP_BASE_URL`、`WECOM_*` 保持未设置。企业微信登录要等域名和密钥配好后才可用。升级会写入新的版本目录并保留上一版本，检查失败时回滚。
