@@ -928,31 +928,56 @@ code {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "brand user" "nav nav";
     height: auto;
-    padding: 8px var(--gutter) 0;
-    gap: 0 8px;
+    padding: 10px var(--gutter) 0;
+    gap: 6px 12px;
   }
-  .brand { grid-area: brand; gap: 8px; }
-  .brand-logo { height: 22px; }
+  .brand { grid-area: brand; gap: 8px; min-height: 44px; }
+  .brand-logo { height: 24px; }
   .brand-name { font-size: 17px; }
-  .user-chip { grid-area: user; gap: 10px; }
+  .user-chip { grid-area: user; gap: 14px; }
   .user-dept { display: none; }
-  .switch-link { font-size: 13px; padding: 8px 0; }
-  .nav { grid-area: nav; height: 44px; gap: 0; overflow-x: auto; scrollbar-width: none; }
+  .switch-link { font-size: 14px; padding: 10px 0; }
+  .nav {
+    grid-area: nav;
+    height: auto;
+    min-height: 44px;
+    gap: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 calc(-1 * var(--gutter));
+    padding: 0 var(--gutter);
+  }
   .nav::-webkit-scrollbar { display: none; }
-  .nav-link { padding: 0 14px; font-size: 15px; }
+  .nav-link { padding: 0 12px; font-size: 15px; flex-shrink: 0; }
   .nav-link:first-child { padding-left: 0; }
 
-  .banner-inner { padding: 16px var(--gutter) 18px; min-height: 88px; }
+  .banner {
+    background: #eef7fa;
+    display: flex;
+    flex-direction: column;
+  }
+  .banner::after {
+    content: "";
+    display: block;
+    height: 68px;
+    background: #e8f4f8 url("/static/img/banner.svg") right center / cover no-repeat;
+    border-top: 1px solid var(--rule);
+  }
+  .banner-inner {
+    padding: 16px var(--gutter) 14px;
+    min-height: 0;
+    align-items: flex-start;
+  }
+  .banner-text { max-width: none; }
   .banner-text h1 { font-size: 22px; }
-  .banner-text p { font-size: 13px; }
-  .banner-home .banner-inner { min-height: 92px; padding: 16px var(--gutter) 18px; }
+  .banner-text p { font-size: 13.5px; line-height: 1.55; }
+  .banner-home .banner-inner { min-height: 0; padding: 16px var(--gutter) 14px; }
   .banner-home .banner-text h1 { font-size: 24px; }
   .banner-home .banner-text p {
-    font-size: 13px;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow: hidden;
+    font-size: 13.5px;
+    display: block;
+    overflow: visible;
+    -webkit-line-clamp: unset;
   }
 
   .page { padding: 14px 0 56px; }
@@ -974,10 +999,22 @@ code {
   .nav-link { min-height: 44px; }
   .switch-link { min-height: 44px; display: inline-flex; align-items: center; }
 
-  .filter-bar { padding: 10px 12px; margin-bottom: 12px; }
+  .filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+    margin-bottom: 12px;
+  }
   .filter-bar > .filter-date { display: none; }
-  .filter-details { display: block; }
-  .filter-toggle { display: flex; justify-content: space-between; width: 100%; padding: 2px 0 10px; }
+  .filter-details { display: block; width: 100%; }
+  .filter-toggle {
+    display: flex;
+    justify-content: space-between;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 0;
+  }
   .filter-toggle::after { content: "展开 ▾"; font-size: 13px; color: var(--accent); font-weight: 700; }
   .filter-details[open] .filter-toggle::after { content: "收起 ▴"; }
   .filter-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; padding-bottom: 4px; }
@@ -986,10 +1023,11 @@ code {
   .filter-search { grid-column: 1 / -1; }
   .filter-bar > .filter-fields > .filter-field.filter-date { grid-column: 1 / -1; }
   .filter-hint { max-width: none; }
-  .filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
-  .filter-actions .btn { height: 44px; min-height: 44px; }
+  .filter-actions { grid-column: 1 / -1; justify-content: stretch; }
+  .filter-actions .btn { height: 44px; min-height: 44px; flex: 1; }
   .filter-reset { padding-bottom: 0; grid-column: 1 / -1; text-align: right; }
-  .bucket-strip { margin-top: 0; }
+  .filter-bar > .btn { width: 100%; }
+  .bucket-strip { margin-top: 0; line-height: 1.7; }
 
   .tabs .tab { margin-right: 18px; padding: 11px 0 12px; font-size: 15px; }
   .todo-item { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px 0; }
@@ -1064,7 +1102,9 @@ code {
 
 @media (max-width: 520px) {
   .kpi-value { font-size: 26px; }
-  .banner-text h1 { font-size: 20px; }
+  .banner-text h1 { font-size: 22px; }
+  .banner-home .banner-text h1 { font-size: 24px; }
+  .banner::after { height: 64px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
