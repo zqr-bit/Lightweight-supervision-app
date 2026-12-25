@@ -118,13 +118,8 @@ def _regular_line(task: dict) -> str:
     return "请按期办理。"
 
 
-def _reminder_content(task: dict, line: str) -> str:
-    return (
-        f"【经营督办】{task['code']}《{task['title']}》\n"
-        f"{line}\n"
-        f"截止 {task['due_on']} · 主办：{task['owner_dept_name']}\n"
-        f"{config.BASE_URL}/tasks/{task['id']}"
-    )
+def _reminder_content(task: dict, line: str, link: str) -> str:
+    return workflow._msg(task, line, link)
 
 
 def generate_reminders(conn, now: datetime | None = None) -> dict:
@@ -143,11 +138,13 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             except workflow.AppError:
                 rule = dict(workflow.DEFAULT_REMINDER)
             created_dt = parse_iso(task["created_at"])
-            link = f"{config.BASE_URL}/tasks/{task['id']}"
             tid = task["id"]
+            last_event = workflow._last_events_map(conn, [tid]).get(tid)
 
-            def add(recipient: str, kind: str, content: str, dedup_key: str) -> None:
+            def add(recipient: str, kind: str, line: str, dedup_key: str) -> None:
                 nonlocal created
+                link = workflow.notification_link(conn, task, recipient, kind, last_event)
+                content = _reminder_content(task, line, link)
                 ok = workflow.enqueue_notification(
                     conn, task_id=tid, recipient_id=recipient, kind=kind,
                     content=content, link=link, dedup_key=dedup_key, now=now,
@@ -159,9 +156,8 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             slot = _latest_slot(rule, created_dt, now)
             if slot is not None:
                 line = _regular_line(task)
-                content = _reminder_content(task, line)
                 for rid in _regular_recipients(task, admin_ids):
-                    add(rid, "remind_regular", content, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
+                    add(rid, "remind_regular", line, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
 
             # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
             # 待战略经营部复核时，临期/逾期发给在职管理员（可同时保留经办人）
@@ -183,9 +179,9 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             if planned_dt <= now and today <= due:
                 days_left = (due - today).days
                 when = "今天到期" if days_left == 0 else f"将于 {task['due_on']} 到期（剩余 {days_left} 天）"
-                content = _reminder_content(task, f"【临期预警】{when}，请抓紧办理。")
+                line = f"【临期预警】{when}，请抓紧办理。"
                 for rid in remind_to:
-                    add(rid, "remind_upcoming", content, f"rem:{tid}:upcoming:{rid}:{task['due_on']}")
+                    add(rid, "remind_upcoming", line, f"rem:{tid}:upcoming:{rid}:{task['due_on']}")
 
             # 3) 逾期提醒：逾期后每 overdue_every_days 天一次
             elapsed = (today - due).days
@@ -196,11 +192,9 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                     n -= 1
                     slot_date = due + timedelta(days=n * every)
                 if n >= 1 and now >= at(slot_date, t):
-                    content = _reminder_content(
-                        task, f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请尽快办理并申请闭环。"
-                    )
+                    line = f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请尽快办理并申请闭环。"
                     for rid in remind_to:
-                        add(rid, "remind_overdue", content, f"rem:{tid}:overdue:{rid}:{slot_date.isoformat()}")
+                        add(rid, "remind_overdue", line, f"rem:{tid}:overdue:{rid}:{slot_date.isoformat()}")
     return {"planned": created, "scanned": len(rows)}
 
 

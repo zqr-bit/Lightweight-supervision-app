@@ -316,6 +316,53 @@ def fill_href(task_id: int, last_event: dict | None) -> str:
     return f"/tasks/{task_id}/fill?mode={fill_mode_for_event(last_event)}"
 
 
+FILL_NOTIFY_KINDS = ("assigned", "progress_confirmed", "rejected")
+REVIEW_NOTIFY_KINDS = ("progress_todo", "dept_review_todo", "final_review_todo")
+REMIND_NOTIFY_KINDS = ("remind_regular", "remind_upcoming", "remind_overdue")
+
+
+def can_view_stats(user: dict | None) -> bool:
+    """与统计页同一口径：管理员、高管，或有管理范围的负责人 / 指定审核人。"""
+    if not user:
+        return False
+    return bool(user.get("is_admin") or user.get("is_exec") or user.get("managed_dept_ids"))
+
+
+def notification_path(conn, task: dict, recipient_id: str, kind: str,
+                      last_event: dict | None = None) -> str:
+    """按待办类型给出消息落地路径：填写 / 审核 / 统计，其余回事项详情。
+
+    鉴权仍由对应页面在后端判定；这里只选择接收人打开后应办理或查看的页面。
+    """
+    tid = int(task["id"])
+    stage = task["stage"]
+    user = user_context(conn, recipient_id)
+    detail = f"/tasks/{tid}"
+    review = f"/tasks/{tid}/review"
+    fill = fill_href(tid, last_event)
+
+    if kind in FILL_NOTIFY_KINDS:
+        return fill
+    if kind in REVIEW_NOTIFY_KINDS:
+        return review
+    if kind == "closed_notice":
+        return "/stats" if can_view_stats(user) else detail
+    if kind in REMIND_NOTIFY_KINDS or kind in ("reviewer_reassigned", "task_amended"):
+        if stage == "working" and task.get("assignee_id") == recipient_id:
+            return fill
+        if stage in ("progress_review", "dept_review") and task.get("reviewer_id") == recipient_id:
+            return review
+        if stage == "final_review" and user and user.get("is_admin"):
+            return review
+        return detail
+    return detail
+
+
+def notification_link(conn, task: dict, recipient_id: str, kind: str,
+                      last_event: dict | None = None) -> str:
+    return config.BASE_URL + notification_path(conn, task, recipient_id, kind, last_event)
+
+
 def pending_assign_count(conn, user: dict | None = None) -> int:
     """管理员可见的待指定经办人数量；非管理员返回 0。"""
     if user is not None and not user.get("is_admin"):
@@ -820,10 +867,6 @@ def _insert_event(conn, task_id: int, action: str, actor_id: str, note: str,
     return int(cur.lastrowid)
 
 
-def _link_text(task_id: int) -> str:
-    return f"{config.BASE_URL}/tasks/{task_id}"
-
-
 def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: str, content: str,
                          link: str, dedup_key: str, now: datetime) -> bool:
     """写入待发消息；接收人不存在/已停用时跳过。返回是否新增。"""
@@ -839,28 +882,29 @@ def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: 
     return cur.rowcount > 0
 
 
-def _msg(task: dict, line: str) -> str:
-    """统一消息模板：标题、说明、截止/部门、跳转链接。"""
+def _msg(task: dict, line: str, link: str) -> str:
+    """统一消息模板：标题、说明、截止/部门、按动作落地的跳转链接。"""
     return (
         f"【经营督办】{task['code']}《{task['title']}》\n"
         f"{line}\n"
         f"截止 {task['due_on']} · 主办：{task.get('owner_dept_name', '')}\n"
-        f"{_link_text(task['id'])}"
+        f"{link}"
     )
 
 
 def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name: str,
                       now: datetime, note: str = "", new_assignee: str | None = None) -> None:
     task = _fetch_task_row(conn, task_id)
-    link = _link_text(task_id)
+    last_event = _last_events_map(conn, [task_id]).get(task_id)
     admin_ids = list_active_admins(conn)
 
     def send(recipient: str, kind: str, line: str, suffix: str = "") -> None:
         if not recipient:
             return
+        link = notification_link(conn, task, recipient, kind, last_event)
         dedup = f"evt:{event_id}:{kind}:{recipient}{suffix}"
         enqueue_notification(conn, task_id=task_id, recipient_id=recipient, kind=kind,
-                             content=_msg(task, line), link=link, dedup_key=dedup, now=now)
+                             content=_msg(task, line, link), link=link, dedup_key=dedup, now=now)
 
     if action == "create":
         send(task["reviewer_id"], "assign_todo", "新事项已派发，请指定经办人。")
@@ -1319,10 +1363,13 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             _notify_for_event(conn, task_id, event_id, action, actor["name"], now, note=ev_note,
                               new_assignee=(new_assignee_name if action in ("assign", "transfer", "amend") else None))
             if action == "amend" and old_reviewer_id and old_reviewer_id != (updates.get("reviewer_id") or task["reviewer_id"]):
+                amended = _fetch_task_row(conn, task_id)
+                last_event = _last_events_map(conn, [task_id]).get(task_id)
+                link = notification_link(conn, amended, old_reviewer_id, "task_amended", last_event)
                 enqueue_notification(
                     conn, task_id=task_id, recipient_id=old_reviewer_id, kind="task_amended",
-                    content=_msg(_fetch_task_row(conn, task_id), "事项主办部门或审核人已调整，您不再担任该事项审核人。"),
-                    link=_link_text(task_id),
+                    content=_msg(amended, "事项主办部门或审核人已调整，您不再担任该事项审核人。", link),
+                    link=link,
                     dedup_key=f"evt:{event_id}:task_amended:{old_reviewer_id}:old",
                     now=now,
                 )
