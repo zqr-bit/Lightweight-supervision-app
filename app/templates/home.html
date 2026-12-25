@@ -39,8 +39,22 @@
       {% if has_filter %}<a class="filter-reset" href="/?tab={{ tab }}">重置筛选</a>{% endif %}
     </div>
   </details>
+  {% if user.is_admin %}
+  <a class="btn btn-primary btn-sm" href="/tasks/new">新建督办</a>
+  {% endif %}
   <span class="filter-date">{{ today_text }}</span>
 </form>
+
+{% if user.is_admin %}
+<div class="bucket-strip">
+  待指定经办人 <strong>{{ pending_assign_count }}</strong> 项
+  · 待复核销号 <strong>{{ final_review_count }}</strong> 项
+  {% if pending_assign_count %}
+  · <a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>
+  {% endif %}
+  · <a class="text-link" href="/tasks/new">新建督办</a>
+</div>
+{% endif %}
 
 <div class="home-grid">
   <section class="panel home-main" aria-label="我的事项">
@@ -81,17 +95,37 @@
       <div class="empty">
         {% if has_filter %}
           <p class="empty-title">当前筛选条件下没有事项</p>
-          <p class="empty-sub">可放宽筛选条件，或<a class="text-link" href="/?tab={{ tab }}">清除筛选</a>。</p>
+          <p class="empty-sub">可放宽筛选条件，或<a class="text-link" href="/?tab={{ tab }}">清除筛选</a>。
+            {% if user.is_admin %}
+              {% if pending_assign_count %}仍有 {{ pending_assign_count }} 项待指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有待指定经办人的事项。{% endif %}
+            {% endif %}
+          </p>
         {% elif tab == 'todo' %}
           <p class="empty-title">当前没有待你处理的事项</p>
-          {% if user.is_exec %}
+          {% if user.is_admin %}
+          <p class="empty-sub">
+            {% if pending_assign_count %}
+            当前没有待复核事项，还有 {{ pending_assign_count }} 项待指定经办人。
+            请<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>并指定经办人。
+            {% else %}
+            当前没有待复核事项，也没有待指定经办人的事项。
+            {% endif %}
+            可<a class="text-link" href="/tasks/new">新建督办</a>。
+          </p>
+          {% elif user.is_exec %}
           <p class="empty-sub">高管账号为只读查看，可前往<a class="text-link" href="/stats">统计分析</a>或<a class="text-link" href="/ledger">督办台账</a>查看。</p>
           {% else %}
           <p class="empty-sub">{% if counts.related %}有 {{ counts.related }} 项经手事项正由他人办理，可在“我经手的”中查看。{% else %}你经手的事项均已办结。{% endif %}</p>
           {% endif %}
         {% elif tab == 'related' %}
           <p class="empty-title">没有正由他人办理的经手事项</p>
-          <p class="empty-sub">{% if user.is_exec %}高管账号不参与具体办理，可前往<a class="text-link" href="/stats">统计分析</a>查看整体情况。{% else %}与你相关的事项都在“待我处理”或“已办结”中。{% endif %}</p>
+          <p class="empty-sub">
+            {% if user.is_admin %}
+              {% if pending_assign_count %}还有 {{ pending_assign_count }} 项待指定经办人，请在“待我处理”中办理，或<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有待指定经办人的事项。{% endif %}
+              可<a class="text-link" href="/tasks/new">新建督办</a>。
+            {% elif user.is_exec %}高管账号不参与具体办理，可前往<a class="text-link" href="/stats">统计分析</a>查看整体情况。
+            {% else %}与你相关的事项都在“待我处理”或“已办结”中。{% endif %}
+          </p>
         {% else %}
           <p class="empty-title">还没有已办结的事项</p>
           <p class="empty-sub">事项经战略经营部复核销号后会显示在这里。</p>

@@ -101,8 +101,13 @@
         <div class="action-block">
           <p class="action-lead">{% if t.latest_reject %}事项已退回，请按退回原因补充材料后重新提交。{% else %}日常填报只需进度说明；完成后申请闭环并上传证明附件。{% endif %}</p>
           <div class="action-buttons">
+            {% if t.fill_mode == 'close' %}
+            <a class="btn btn-primary btn-block" href="/tasks/{{ t.id }}/fill?mode=close">申请闭环</a>
+            <a class="btn btn-outline btn-block" href="/tasks/{{ t.id }}/fill?mode=progress">填报进度</a>
+            {% else %}
             <a class="btn btn-primary btn-block" href="/tasks/{{ t.id }}/fill?mode=progress">填报进度</a>
             <a class="btn btn-outline btn-block" href="/tasks/{{ t.id }}/fill?mode=close">申请闭环</a>
+            {% endif %}
           </div>
         </div>
         {% endif %}

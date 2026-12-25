@@ -307,6 +307,7 @@ def test_reject_in_progress_review_requires_note(conn):
     assert home["counts"]["todo"] == 1
     assert home["todo"][0]["latest_reject_note"] == "差异原因未说明，请补充。"
     assert home["todo"][0]["my_action"]["label"] == "补充材料"
+    assert home["todo"][0]["my_action"]["href"] == f"/tasks/{tid}/fill?mode=progress"
     assert home["rejects"][0]["note"] == "差异原因未说明，请补充。"
     detail = workflow.get_task_detail(conn, wf, tid, today=today)
     assert detail["latest_reject"]["note"] == "差异原因未说明，请补充。"
@@ -333,6 +334,10 @@ def test_reject_in_dept_review_and_final_review(conn):
     v = v["version"]
     row = workflow.get_task_row_or_404(conn, tid)
     assert row["stage"] == "working"
+    home_close = workflow.home_data(conn, workflow.user_context(conn, "wangfang"))
+    close_item = next(d for d in home_close["todo"] if d["id"] == tid)
+    assert close_item["my_action"]["label"] == "补充材料"
+    assert close_item["my_action"]["href"] == f"/tasks/{tid}/fill?mode=close"
 
     # 已用于上次提交的证明附件不能重复使用
     with pytest.raises(workflow.AppError) as ei:
@@ -478,14 +483,14 @@ def test_home_data_counts_and_summary(conn):
 
     # 经办人：待办 1 项
     wf = workflow.home_data(conn, workflow.user_context(conn, "wangfang"), today=today)
-    assert wf["counts"] == {"todo": 1, "related": 0, "closed": 0}
+    assert wf["counts"]["todo"] == 1 and wf["counts"]["related"] == 0 and wf["counts"]["closed"] == 0
     assert wf["summary"] == "今天要办 1 项，最近一项 11-20 截止。"
     assert wf["todo"][0]["my_action"]["label"] == "填报进度"
     assert [u["id"] for u in wf["upcoming"]] == [tid]  # 5 天内到期 → 近期截止
 
     # 负责人：事项在他人手中办理 → 出现在“我经手的”，不在待办
     lq = workflow.home_data(conn, workflow.user_context(conn, "liqiang"), today=today)
-    assert lq["counts"] == {"todo": 0, "related": 1, "closed": 0}
+    assert lq["counts"]["todo"] == 0 and lq["counts"]["related"] == 1 and lq["counts"]["closed"] == 0
     assert lq["summary"] == "当前没有待你处理的事项，1 项正由他人办理中。"
 
     # 经办人提交进度 → 负责人待办出现“确认进度”
@@ -509,7 +514,7 @@ def test_home_data_counts_and_summary(conn):
     assert len(wf3["rejects"]) == 1
     assert wf3["rejects"][0]["note"] == "请补充数据来源"
     assert wf3["rejects"][0]["action_label"] == "去补充"
-    assert wf3["rejects"][0]["href"] == f"/tasks/{tid}/fill"
+    assert wf3["rejects"][0]["href"] == f"/tasks/{tid}/fill?mode=progress"
 
 
 # ---------------------------------------------------------------------------

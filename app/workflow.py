@@ -283,7 +283,10 @@ def visibility_clause(conn, user: dict) -> tuple[str, list]:
 
 
 def related_clause(conn, user: dict) -> tuple[str, list]:
-    """与本人有关的事项：本人是审核人/经办人/建单人，或本人负责（含指定审核）的部门主办/协办。"""
+    """与本人有关的事项：本人是审核人/经办人/建单人，或本人负责（含指定审核）的部门主办/协办。
+
+    战略经营部管理员额外看到全部待派发与待复核事项，便于督办，不依赖是否本人建单。
+    """
     depts = sorted(set(user["managed_dept_ids"]) | set(user["exec_scopes"]))
     ors = ["t.reviewer_id = ?", "t.assignee_id = ?", "t.created_by = ?"]
     params: list = [user["userid"], user["userid"], user["userid"]]
@@ -293,7 +296,31 @@ def related_clause(conn, user: dict) -> tuple[str, list]:
         params.extend(depts)
         ors.append(f"EXISTS (SELECT 1 FROM task_helpers h WHERE h.task_id = t.id AND h.dept_id IN ({ph}))")
         params.extend(depts)
-    return "(" + " OR ".join(ors) + ")", params
+    sql = "(" + " OR ".join(ors) + ")"
+    if user.get("is_admin"):
+        sql = f"({sql} OR t.stage IN ('pending_assign', 'final_review'))"
+    return sql, params
+
+
+CLOSE_REJECT_STAGES = ("dept_review", "final_review")
+
+
+def fill_mode_for_event(last_event: dict | None) -> str:
+    """退回后的填报模式：闭环材料被退回走 close，进度退回走 progress。"""
+    if last_event and last_event.get("action") == "reject" and last_event.get("from_stage") in CLOSE_REJECT_STAGES:
+        return "close"
+    return "progress"
+
+
+def fill_href(task_id: int, last_event: dict | None) -> str:
+    return f"/tasks/{task_id}/fill?mode={fill_mode_for_event(last_event)}"
+
+
+def pending_assign_count(conn, user: dict | None = None) -> int:
+    """管理员可见的待指定经办人数量；非管理员返回 0。"""
+    if user is not None and not user.get("is_admin"):
+        return 0
+    return int(conn.execute("SELECT COUNT(*) AS c FROM tasks WHERE stage = 'pending_assign'").fetchone()["c"])
 
 
 def can_view_task(conn, user: dict, task: dict, helper_ids: list[int] | None = None) -> bool:
@@ -524,9 +551,11 @@ def primary_action(user: dict, task: dict, allowed: list[str], last_event: dict 
     if "assign" in allowed:
         return {"action": "assign", "label": "指定经办人", "href": f"/tasks/{tid}#action", "primary": True}
     if task["stage"] == "working" and task["assignee_id"] == user["userid"]:
+        href = fill_href(tid, last_event)
         if last_event and last_event["action"] == "reject":
-            return {"action": "submit_close", "label": "补充材料", "href": f"/tasks/{tid}/fill", "primary": True}
-        return {"action": "report", "label": "填报进度", "href": f"/tasks/{tid}/fill", "primary": True}
+            action = "submit_close" if fill_mode_for_event(last_event) == "close" else "report"
+            return {"action": action, "label": "补充材料", "href": href, "primary": True}
+        return {"action": "report", "label": "填报进度", "href": href, "primary": True}
     if "confirm_progress" in allowed:
         return {"action": "confirm_progress", "label": "确认进度", "href": f"/tasks/{tid}/review", "primary": True}
     if "approve_dept" in allowed:
@@ -609,7 +638,9 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
     if events and events[-1]["action"] == "reject" and task["stage"] != "closed":
         le = events[-1]
         t["latest_reject"] = {"note": le["note"], "actor_name": le["actor_name"],
-                              "time_text": le["created_at"][5:16].replace("T", " ")}
+                              "time_text": le["created_at"][5:16].replace("T", " "),
+                              "from_stage": le.get("from_stage")}
+    t["fill_mode"] = fill_mode_for_event(last_event)
     t["source_file"] = None
     if task.get("source_file_id"):
         f = conn.execute("SELECT id, name FROM files WHERE id = ?", (task["source_file_id"],)).fetchone()
@@ -1398,7 +1429,7 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
                 "id": d["id"], "title": d["title"], "code": d["code"],
                 "note": le["note"], "actor_name": le["actor_name"],
                 "time_text": le["created_at"][5:16].replace("T", " "),
-                "href": f"/tasks/{d['id']}/fill" if d["assignee_id"] == user["userid"] else f"/tasks/{d['id']}",
+                "href": fill_href(d["id"], le) if d["assignee_id"] == user["userid"] else f"/tasks/{d['id']}",
                 "action_label": "去补充" if d["assignee_id"] == user["userid"] else "查看",
             })
     rejects.sort(key=lambda r: r["time_text"], reverse=True)
@@ -1420,29 +1451,47 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
     related_all.sort(key=lambda d: (d["due_on"], d["id"]))
     closed_all.sort(key=lambda d: (d.get("closed_at") or "", d["id"]), reverse=True)
 
+    n_pending = sum(1 for d in decorated if d["stage"] == "pending_assign")
+    n_final = sum(1 for d in decorated if d["stage"] == "final_review")
+
     # 横幅摘要（真实数据）
     n_todo = len(todo_all)
     n_overdue = sum(1 for d in todo_all if d["is_overdue"])
     if n_todo == 0:
-        if related_all:
+        if user.get("is_admin") and n_pending:
+            summary = f"当前没有待复核事项，还有 {n_pending} 项待指定经办人。"
+        elif related_all:
             summary = f"当前没有待你处理的事项，{len(related_all)} 项正由他人办理中。"
         else:
             summary = "当前没有待你处理的事项。"
     else:
         summary = f"今天要办 {n_todo} 项"
+        extras = []
+        if user.get("is_admin"):
+            if n_pending:
+                extras.append(f"{n_pending} 项待指定经办人")
+            if n_final:
+                extras.append(f"{n_final} 项待复核销号")
         if n_overdue:
-            summary += f"，其中 {n_overdue} 项已逾期"
+            extras.append(f"{n_overdue} 项已逾期")
+        if extras:
+            summary += "，其中 " + "、".join(extras)
         upcoming_due = [d["due_on"] for d in todo_all if not d["is_overdue"]]
         if upcoming_due:
             summary += f"，最近一项 {md(date.fromisoformat(min(upcoming_due)))} 截止。"
-        else:
+        elif n_overdue:
             summary += "，均已逾期，请尽快办理。"
+        else:
+            summary += "。"
     return {
         "today": today,
         "todo": apply_filters(todo_all),
         "related": apply_filters(related_all),
         "closed": apply_filters(closed_all),
-        "counts": {"todo": len(todo_all), "related": len(related_all), "closed": len(closed_all)},
+        "counts": {
+            "todo": len(todo_all), "related": len(related_all), "closed": len(closed_all),
+            "pending_assign": n_pending, "final_review": n_final,
+        },
         "summary": summary,
         "upcoming": upcoming,
         "rejects": rejects[:5],
