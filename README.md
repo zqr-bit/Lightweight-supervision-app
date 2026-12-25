@@ -136,3 +136,28 @@ python scripts/take_screenshots.py
 
 - 接口文档：`docs/接口文档.md`（页面路由、`/api/v1` 全部接口、状态机动作、错误码）。
 - 待联调清单：`docs/待联调清单.md`（企微 OAuth/通讯录/消息/回调、纪要解析服务、定时任务、HTTPS 与密钥、数据备份等，均已在代码中标记）。
+
+## 8. Linux 迁移（单脚本）
+
+默认安装到 `/opt/duban`，只监听 `127.0.0.1:8000`。先做 dry-run，确认检查通过后再安装。安装目录若已存在且非空，必须加 `--upgrade`。脚本不会改安装目录以外的文件，也不会改 systemd / nginx / 系统账号。
+
+从源码检查：
+
+```bash
+bash scripts/linux-migrate.sh --dry-run
+```
+
+生成可上传一次的自解包文件：
+
+```bash
+bash scripts/linux-migrate.sh --pack
+```
+
+在目标机上先检查、再安装：
+
+```bash
+bash scripts/duban-deploy-v1.0.0.sh --dry-run
+bash scripts/duban-deploy-v1.0.0.sh
+```
+
+公网域名和企业微信密钥尚未配置时，`APP_ENV`、`APP_BASE_URL`、`WECOM_*` 保持未设置。企业微信登录要等域名和密钥配好后才可用。
