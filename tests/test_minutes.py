@@ -63,6 +63,80 @@ def test_extract_monthly_sample(conn):
     assert first["helper_names"] == ["财务资产部"] and first["excerpt"]
 
 
+FORMAL_MONTHLY_ISSUE9 = """ - 1  -
+金开新能源股份有限公司月度经营分析会
+会议纪要
+2026年第9期
+战略经营部 2026年12月21日
+2026年12月21日，公司召开2026年第9次月度经营分析会，部署近
+期重点工作，议定事项如下：
+一、关于谋划2027年重点工作事项
+会议认为，经过一段时期的管理建设，公司经营管理水平显著提升。
+（一）业务布局方面，重点抓好算力业务布局、供应链资源拓展、
+火电工程建设管理工作。
+杨骞副总经理牵头，智算子公司主办。工程方面，算力服务器超节
+点化是确定性趋势，为乌兰察布智算中心项目打好基础。
+张宇光副总经理牵头，供应链子公司主办。加强算力行业客户资源
+拓展，支撑算力主业发展。
+张宇光副总经理牵头，火电工作组主办，组织项目建设方案汇报，
+科技安质部、采购管理部列席。
+2027年1月31日前完成。建立工程周报机制，周度工作例会汇报。
+ - 2  -
+（二）内部管理方面，重点抓好全流程系统建设，完善生产、交易
+管理机制。
+数智化工作组主办。推进全流程系统建设，以投管平台为核心。
+赵超副总经理牵头，科技安质部主办、电力营销部协办，制定分公
+司及运维单位管理评价方案，2027年2月28日前专项汇报；电力营销部
+主办，制定交易服务单位评价方案，2027年3月31日前专项汇报。
+二、关于强化风电项目前置研判事项
+赵超副总经理牵头，科技安质部主办。强化BT项目投决环节前置研
+判。2027年1月31日前，方案完成分管领导汇报。
+白瓅琨副书记牵头，采购管理部主办。针对风电项目，加强风机采
+购后履约管理。2027年1月31日前，方案完成分管领导汇报。
+三、关于加强运维单位组件清洗管理工作事项
+杨骞副总经理牵头，华南分公司主办。督促运维单位按合同约定完
+成清洗作业，跟进效果评估。
+四、关于国补应收回款管理事项
+杨隽总牵头，财务管理部主办。国补应收回款管理工作由科技安质
+部移交至财务管理部。
+ - 3  -
+（本页无正文）
+会议出席人员：
+尤明杨、白瓅琨、赵亮
+记录：杨琳琳
+"""
+
+
+def test_extract_formal_monthly_issue9(conn):
+    cands = minutes.extract_candidates(
+        conn, "金开新能源股份有限公司月度经营分析会会议纪要（2026年第9期）.pdf.txt",
+        FORMAL_MONTHLY_ISSUE9.encode("utf-8"),
+    )
+    assert all(c["occurred_on"] == "2026-12-21" for c in cands)
+    assert all(c["suggested_type_name"] == "月度" for c in cands)
+    blob = " ".join(c["description"] for c in cands)
+    assert "本页无正文" not in blob
+    assert "会议出席人员" not in blob
+    assert not any(c["description"].startswith("1  -") or "会议纪要" in (c["title"] or "") for c in cands)
+
+    owners = [c["owner_dept_name"] for c in cands]
+    dues = [c["due_on"] for c in cands]
+    assert "智算子公司" in blob and "供应链子公司" in blob and "火电工作组" in blob
+    assert "数智化工作组" in blob and "华南分公司" in blob and "财务管理部" in blob
+    assert "2027-01-31" in dues and "2027-02-28" in dues and "2027-03-31" in dues
+    assert owners.count("电力营销部") == 1
+    marketing = next(c for c in cands if c["owner_dept_name"] == "电力营销部")
+    assert marketing["due_on"] == "2027-03-31"
+    assert "电力营销部主办" in marketing["description"]
+    eval_item = next(c for c in cands if "分公司及运维单位管理评价方案" in c["description"])
+    assert eval_item["owner_dept_name"] is None
+    assert eval_item["helper_dept_names"] == ["电力营销部"]
+    assert eval_item["due_on"] == "2027-02-28"
+    last = next(c for c in cands if "国补应收回款" in c["description"])
+    assert "尤明杨" not in last["description"]
+    assert len(cands) == 10
+
+
 def test_extract_errors_and_empty_results(conn):
     # 不支持的格式
     with pytest.raises(minutes.ExtractError) as ei:
