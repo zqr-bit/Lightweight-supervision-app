@@ -3,115 +3,71 @@
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
   <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传纪要并提取</li>
-  <li class="step" data-step="2"><span class="step-no">2</span>核对并补全事项信息</li>
-  <li class="step" data-step="3"><span class="step-no">3</span>确认派发</li>
+  <li class="step" data-step="2"><span class="step-no">2</span>核对事项清单</li>
+  <li class="step" data-step="3"><span class="step-no">3</span>确认并批量派发</li>
 </ol>
 
 <section class="panel" id="uploadPanel">
   <div class="panel-head">
     <h2 class="panel-title">上传会议纪要</h2>
-    <span class="panel-hint">支持 {{ allowed_exts }} · 单个文件不超过 {{ max_mb }} MB</span>
+    <span class="panel-hint">一次上传，自动提取全部待办事项，核对后统一派发</span>
   </div>
   <div class="panel-body">
-    <div class="upload-row">
-      <div class="file-picker">
+    <div class="upload-box">
+      <div class="file-picker upload-box-main">
         <input class="file-input-native" type="file" id="minutesFile" accept=".pdf,.docx,.txt,.md" aria-label="选择纪要文件">
         <label class="btn btn-outline file-picker-btn" for="minutesFile">选择文件</label>
-        <span class="file-picker-name" data-empty="未选择文件">未选择文件</span>
+        <span class="file-picker-name" data-empty="尚未选择文件">尚未选择文件</span>
       </div>
-      <button type="button" class="btn btn-primary" id="extractBtn">上传并提取</button>
+      <button type="button" class="btn btn-primary upload-submit" id="extractBtn">上传并提取</button>
     </div>
+    <p class="upload-hint">支持 PDF、Word(docx)、文本(txt / md)，单个文件不超过 {{ max_mb }} MB。上传后自动提取待办事项候选，核对后一次派发全部事项；纪要文件会保留为各事项来源。</p>
     <div class="inline-info" id="extractStatus" hidden></div>
     <div class="inline-error" id="extractError" hidden role="alert"></div>
-    <div class="sample-row">
-      <span class="sample-label">没有现成文件？使用示例纪要：</span>
-      {% for s in samples %}
-      <button type="button" class="btn btn-outline btn-sm sample-btn" data-sample-index="{{ loop.index0 }}">{{ s.name }}</button>
-      {% endfor %}
-      <button type="button" class="btn btn-ghost btn-sm" id="skipUploadBtn">跳过上传，手工录入</button>
+    <div class="upload-alt">
+      <span>没有现成文件？</span>
+      {% for s in samples %}<button type="button" class="link-btn sample-btn" data-sample-index="{{ loop.index0 }}">{{ s.name }}</button>{% endfor %}
+      <span class="upload-alt-sep" aria-hidden="true">|</span>
+      <button type="button" class="link-btn" id="skipUploadBtn">跳过上传，手工录入</button>
     </div>
-    <p class="form-hint">上传后将由本地规则（演示版，待对接纪要解析服务）提取待办事项候选，提取结果需人工核对；纪要文件会保留为事项来源。</p>
   </div>
 </section>
 
-<section class="panel" id="extractPanel" hidden>
+<section class="panel" id="itemsPanel" hidden>
   <div class="panel-head">
-    <h2 class="panel-title">提取结果</h2>
-    <span class="panel-hint" id="extractNote"></span>
+    <h2 class="panel-title">核对事项清单</h2>
+    <span class="panel-hint" id="itemsSummary"></span>
   </div>
   <div class="panel-body">
-    <div id="candidateList" class="candidate-list"></div>
-    <p class="form-hint" id="candidateEmptyHint" hidden>可直接在下方向手工表单填写事项信息。</p>
+    <div class="inline-info" id="extractNoteBox" hidden></div>
+    <div class="bulk-bar">
+      <button type="button" class="btn btn-ghost btn-sm" id="checkAllBtn">全选</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="uncheckAllBtn">全不选</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="addItemBtn">添加一条空事项</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="reuploadBtn">重新上传纪要</button>
+      <span class="bulk-count" id="pickCount"></span>
+    </div>
+    <div class="inline-error" id="itemsError" hidden role="alert"></div>
+    <div id="itemList" class="item-list"></div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary btn-lg" id="nextBtn">下一步：确认派发</button>
+      <a class="btn btn-outline btn-lg" href="/">取消</a>
+    </div>
   </div>
 </section>
 
-<section class="panel" id="taskFormPanel">
+<section class="panel" id="confirmPanel" hidden>
   <div class="panel-head">
-    <h2 class="panel-title">事项信息</h2>
-    <span class="panel-hint">带 * 为必填项</span>
+    <h2 class="panel-title">确认并批量派发</h2>
+    <span class="panel-hint">确认后一次建单派发，并通知各主办部门审核人指定经办人</span>
   </div>
   <div class="panel-body">
-    <div class="inline-success" id="applyTip" hidden></div>
-    <div class="inline-error" id="formError" hidden role="alert"></div>
-    <form id="taskForm" novalidate>
-      <div class="form-grid">
-        <label class="field field-full">
-          <span>事项标题 *</span>
-          <input class="input" type="text" id="fTitle" name="title" maxlength="120" placeholder="如：完成 12 月电力营销结算单核对" required>
-        </label>
-        <label class="field">
-          <span>事项类型 *</span>
-          <select class="select" id="fType" name="type_id" required>
-            <option value="">请选择类型</option>
-            {% for t in types %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
-          </select>
-        </label>
-        <label class="field">
-          <span>来源 / 依据 *</span>
-          <input class="input" type="text" id="fSource" name="source" maxlength="200" placeholder="如：2026 年第 9 期月度经营分析会纪要" required>
-        </label>
-        <label class="field">
-          <span>事项产生时间 *</span>
-          <input class="input" type="date" id="fOccurred" name="occurred_on" value="{{ today_iso }}" required>
-        </label>
-        <label class="field">
-          <span>截止日期 *</span>
-          <input class="input" type="date" id="fDue" name="due_on" value="{{ default_due }}" required>
-        </label>
-        <label class="field">
-          <span>主办部门 *</span>
-          <select class="select" id="fOwner" name="owner_dept_id" required>
-            <option value="">请选择主办部门</option>
-            {% for d in depts %}<option value="{{ d.dept_id }}">{{ d.name }}</option>{% endfor %}
-          </select>
-        </label>
-        <div class="field">
-          <span>协办部门（可多选）</span>
-          <div class="chip-group" id="helperChips">
-            {% for d in depts %}
-            <label class="chip"><input type="checkbox" name="helper_dept_id" value="{{ d.dept_id }}"><span>{{ d.name }}</span></label>
-            {% endfor %}
-          </div>
-        </div>
-        <div class="field field-full">
-          <div class="reviewer-hint" id="reviewerHint">选择主办部门后显示审核人。</div>
-        </div>
-        <label class="field field-full">
-          <span>事项描述</span>
-          <textarea class="textarea" id="fDescription" name="description" rows="4" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea>
-        </label>
-      </div>
-
-      <div class="source-file-bar" id="sourceFileBar" hidden>
-        <span>来源纪要：</span><span id="sourceFileName" class="file-chip"></span>
-        <button type="button" class="btn btn-ghost btn-sm" id="removeSourceFile">移除</button>
-      </div>
-
-      <div class="form-actions">
-        <button type="submit" class="btn btn-primary btn-lg" id="submitBtn">确认派发</button>
-        <a class="btn btn-outline btn-lg" href="/">取消</a>
-      </div>
-    </form>
+    <div class="inline-error" id="dispatchError" hidden role="alert"></div>
+    <div id="confirmSummary" class="confirm-list"></div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary btn-lg" id="dispatchBtn">确认派发</button>
+      <button type="button" class="btn btn-outline btn-lg" id="backBtn">返回修改</button>
+    </div>
   </div>
 </section>
 {% endblock %}
@@ -119,32 +75,42 @@
 {% block scripts %}
 <script>
 (function () {
+  var types = {{ types|tojson }};
+  var depts = {{ depts|tojson }};
   var samples = {{ samples|tojson }};
   var reviewerMap = {{ reviewer_json|tojson }};
   var maxMb = {{ max_mb }};
+  var todayIso = {{ today_iso|tojson }};
+  var defaultDue = {{ default_due|tojson }};
   var allowedExts = ['pdf', 'docx', 'txt', 'md'];
+  var CONF_LABEL = { high: '高置信', medium: '中置信', low: '低置信' };
 
   var sourceFileId = null;
-  var candidates = [];
-  var reviewerOk = true;
+  var sourceFileNameSync = '';
+  var items = [];
   var busy = false;
+  var currentStep = 1;
 
   var el = function (id) { return document.getElementById(id); };
   var fileInput = el('minutesFile'), extractBtn = el('extractBtn');
   var extractStatus = el('extractStatus'), extractError = el('extractError');
-  var extractPanel = el('extractPanel'), extractNote = el('extractNote');
-  var candidateList = el('candidateList'), candidateEmptyHint = el('candidateEmptyHint');
-  var formError = el('formError'), applyTip = el('applyTip');
-  var sourceFileBar = el('sourceFileBar'), sourceFileName = el('sourceFileName');
-  var reviewerHint = el('reviewerHint'), submitBtn = el('submitBtn');
-  var taskForm = el('taskForm'), taskFormPanel = el('taskFormPanel');
+  var extractNoteBox = el('extractNoteBox');
+  var itemsPanel = el('itemsPanel'), itemsError = el('itemsError'), itemList = el('itemList');
+  var itemsSummary = el('itemsSummary'), pickCount = el('pickCount');
+  var nextBtn = el('nextBtn'), dispatchBtn = el('dispatchBtn'), backBtn = el('backBtn');
+  var uploadPanel = el('uploadPanel'), reuploadBtn = el('reuploadBtn');
+  var confirmPanel = el('confirmPanel'), confirmSummary = el('confirmSummary');
+  var dispatchError = el('dispatchError');
 
-  var currentStep = 1;
-
-  function formReady() {
-    return !!(el('fTitle').value.trim() && el('fType').value && el('fSource').value.trim()
-      && el('fOccurred').value && el('fDue').value && el('fOwner').value);
-  }
+  var typeOptions = '<option value="">请选择类型</option>' + types.map(function (t) {
+    return '<option value="' + t.id + '">' + DB.escapeHtml(t.name) + '</option>';
+  }).join('');
+  var deptOptions = '<option value="">请选择主办部门</option>' + depts.map(function (d) {
+    return '<option value="' + d.dept_id + '">' + DB.escapeHtml(d.name) + '</option>';
+  }).join('');
+  var helperChips = depts.map(function (d) {
+    return '<label class="chip"><input type="checkbox" data-helper="' + d.dept_id + '"><span>' + DB.escapeHtml(d.name) + '</span></label>';
+  }).join('');
 
   function setStep(n) {
     currentStep = n;
@@ -159,7 +125,7 @@
 
   function syncStepFromForm() {
     if (currentStep < 2) return;
-    setStep(formReady() ? 3 : 2);
+    setStep(confirmPanel.hidden ? 2 : 3);
   }
 
   function showStatus(text) {
@@ -169,64 +135,231 @@
 
   function setBusy(flag, text) {
     busy = flag;
-    DB.setBusy(extractBtn, flag, text || '处理中…');
+    DB.setBusy(extractBtn, flag, text || '上传并提取');
   }
 
-  function setSourceFile(res) {
-    sourceFileId = res ? res.file_id : null;
-    if (res) {
-      sourceFileName.textContent = res.name || ('纪要文件 #' + res.file_id);
-      sourceFileBar.hidden = false;
+  function defaultSource() {
+    if (!sourceFileNameSync) return '';
+    return sourceFileNameSync.replace(/\.[A-Za-z0-9]+$/, '');
+  }
+
+  function deptName(id) {
+    for (var i = 0; i < depts.length; i++) if (Number(depts[i].dept_id) === Number(id)) return depts[i].name;
+    return '';
+  }
+
+  function typeName(id) {
+    for (var i = 0; i < types.length; i++) if (Number(types[i].id) === Number(id)) return types[i].name;
+    return '';
+  }
+
+  function blankItem() {
+    return {
+      enabled: true, title: '', description: '', type_id: null, source: defaultSource(),
+      occurred_on: todayIso, due_on: defaultDue, owner_dept_id: null,
+      helper_dept_ids: [], excerpt: '', confidence: '', confidence_label: ''
+    };
+  }
+
+  function itemFromCandidate(c) {
+    return {
+      enabled: true,
+      title: c.title || '',
+      description: c.description || '',
+      type_id: c.suggested_type_id || c.type_id || null,
+      source: defaultSource() || c.source || '',
+      occurred_on: c.occurred_on || todayIso,
+      due_on: c.suggested_due_on || c.due_on || defaultDue,
+      owner_dept_id: c.owner_dept_id || null,
+      helper_dept_ids: (c.helper_dept_ids || []).slice(),
+      excerpt: c.excerpt || c.source_excerpt || '',
+      confidence: c.confidence || '',
+      confidence_label: c.confidence_label || CONF_LABEL[c.confidence] || ''
+    };
+  }
+
+  function buildCard(item, idx) {
+    var card = document.createElement('article');
+    card.className = 'item-card' + (item.enabled ? '' : ' is-off');
+    card.setAttribute('data-idx', String(idx));
+    card.innerHTML =
+      '<div class="item-head">' +
+        '<label class="item-pick"><input type="checkbox" data-field="enabled"><span class="item-no">事项 ' + (idx + 1) + '</span></label>' +
+        '<span class="confidence"></span>' +
+        '<button type="button" class="link-btn item-remove" data-act="remove">移除</button>' +
+      '</div>' +
+      '<p class="item-excerpt" data-role="excerpt"></p>' +
+      '<div class="form-grid">' +
+        '<label class="field field-full"><span>事项标题 *</span><input class="input" type="text" data-field="title" maxlength="120" placeholder="如：完成 12 月电力营销结算单核对"></label>' +
+        '<label class="field"><span>事项类型 *</span><select class="select" data-field="type_id">' + typeOptions + '</select></label>' +
+        '<label class="field"><span>来源 / 依据 *</span><input class="input" type="text" data-field="source" maxlength="200" placeholder="如：2026 年第 9 期月度经营分析会纪要"></label>' +
+        '<label class="field"><span>事项产生时间 *</span><input class="input" type="date" data-field="occurred_on"></label>' +
+        '<label class="field"><span>截止日期 *</span><input class="input" type="date" data-field="due_on"></label>' +
+        '<label class="field"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select></label>' +
+        '<div class="field"><span>协办部门（可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
+        '<div class="field field-full"><div class="reviewer-hint" data-role="reviewer"></div></div>' +
+        '<label class="field field-full"><span>事项描述</span><textarea class="textarea" data-field="description" rows="3" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea></label>' +
+      '</div>';
+
+    card.querySelector('[data-field="enabled"]').checked = !!item.enabled;
+    card.querySelector('.confidence').textContent = item.confidence_label ? '置信度：' + item.confidence_label : '';
+    var excerptEl = card.querySelector('[data-role="excerpt"]');
+    if (item.excerpt) { excerptEl.textContent = '原文：' + item.excerpt; excerptEl.hidden = false; }
+    else { excerptEl.hidden = true; }
+    card.querySelector('[data-field="title"]').value = item.title || '';
+    card.querySelector('[data-field="type_id"]').value = item.type_id ? String(item.type_id) : '';
+    card.querySelector('[data-field="source"]').value = item.source || '';
+    card.querySelector('[data-field="occurred_on"]').value = item.occurred_on || '';
+    card.querySelector('[data-field="due_on"]').value = item.due_on || '';
+    card.querySelector('[data-field="owner_dept_id"]').value = item.owner_dept_id ? String(item.owner_dept_id) : '';
+    card.querySelector('[data-field="description"]').value = item.description || '';
+    Array.prototype.forEach.call(card.querySelectorAll('[data-helper]'), function (cb) {
+      var hid = Number(cb.getAttribute('data-helper'));
+      cb.checked = item.helper_dept_ids.indexOf(hid) >= 0 && hid !== Number(item.owner_dept_id);
+    });
+    updateCardReviewer(card, item);
+    return card;
+  }
+
+  function updateCardReviewer(card, item) {
+    var hint = card.querySelector('[data-role="reviewer"]');
+    if (!hint) return;
+    hint.classList.remove('is-ok', 'is-warn');
+    if (!item.owner_dept_id) {
+      hint.textContent = '选择主办部门后显示接收负责人。';
+      return;
+    }
+    var rv = reviewerMap[String(item.owner_dept_id)];
+    if (rv) {
+      hint.classList.add('is-ok');
+      hint.textContent = '派发后直接通知 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
     } else {
-      sourceFileName.textContent = '';
-      sourceFileBar.hidden = true;
+      hint.classList.add('is-warn');
+      hint.textContent = '该部门暂无负责人，请先到“配置”中指定审核人后再派发。';
     }
   }
 
-  function escapeHtml(s) {
-    return DB.escapeHtml(s == null ? '' : String(s));
+  function enabledCount() {
+    return items.filter(function (it) { return it.enabled; }).length;
   }
 
-  function confidenceLabel(c) {
-    return c === 'high' ? '高置信' : (c === 'medium' ? '中置信' : '低置信');
+  function updateCounts() {
+    var total = items.length, on = enabledCount();
+    itemsSummary.textContent = '共 ' + total + ' 条，已勾选 ' + on + ' 条待派发';
+    pickCount.textContent = '已选 ' + on + ' / ' + total + ' 条';
+    dispatchBtn.textContent = '确认派发 ' + on + ' 条';
+  }
+
+  function renderAll() {
+    itemList.innerHTML = '';
+    items.forEach(function (it, idx) { itemList.appendChild(buildCard(it, idx)); });
+    itemsPanel.hidden = false;
+    updateCounts();
+  }
+
+  function validateEnabled() {
+    var enabled = items.filter(function (it) { return it.enabled; });
+    if (!enabled.length) return { index: -1, message: '请至少勾选一条要派发的事项' };
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it.enabled) continue;
+      var no = '第 ' + (i + 1) + ' 条：';
+      if (!String(it.title || '').trim()) return { index: i, message: no + '请填写事项标题' };
+      if (!it.type_id) return { index: i, message: no + '请选择事项类型' };
+      if (!String(it.source || '').trim()) return { index: i, message: no + '请填写来源 / 依据' };
+      if (!it.occurred_on) return { index: i, message: no + '请选择事项产生时间' };
+      if (!it.due_on) return { index: i, message: no + '请选择截止日期' };
+      if (it.due_on < it.occurred_on) return { index: i, message: no + '截止日期不能早于事项产生时间' };
+      if (!it.owner_dept_id) return { index: i, message: no + '请选择主办部门' };
+      if (!reviewerMap[String(it.owner_dept_id)]) {
+        return { index: i, message: no + '主办部门「' + deptName(it.owner_dept_id) + '」暂无有效审核人，请先在“配置”中指定审核人' };
+      }
+    }
+    return null;
+  }
+
+  function payloadItems() {
+    return items.filter(function (it) { return it.enabled; }).map(function (it) {
+      return {
+        title: String(it.title || '').trim(),
+        description: String(it.description || '').trim(),
+        type_id: Number(it.type_id),
+        source: String(it.source || '').trim(),
+        occurred_on: it.occurred_on,
+        due_on: it.due_on,
+        owner_dept_id: Number(it.owner_dept_id),
+        helper_dept_ids: it.helper_dept_ids.map(Number),
+        source_file_id: sourceFileId
+      };
+    });
+  }
+
+  function renderConfirm() {
+    var list = items.filter(function (it) { return it.enabled; });
+    var rows = list.map(function (it, n) {
+      var rv = reviewerMap[String(it.owner_dept_id)];
+      var helpers = it.helper_dept_ids.map(deptName).filter(Boolean);
+      return '<div class="confirm-row">' +
+        '<div class="confirm-main">' +
+          '<div class="confirm-title"><span class="confirm-no">' + (n + 1) + '</span>' + DB.escapeHtml(String(it.title || '').trim()) + '</div>' +
+          '<div class="confirm-meta">' + DB.escapeHtml(typeName(it.type_id)) + ' · 主办 ' + DB.escapeHtml(deptName(it.owner_dept_id)) +
+            (helpers.length ? ' · 协办 ' + DB.escapeHtml(helpers.join('、')) : '') +
+            ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
+        '</div>' +
+        '<div class="confirm-reviewer">派发至：' + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
+      '</div>';
+    }).join('');
+    confirmSummary.innerHTML = '<p class="confirm-lead">以下 ' + list.length + ' 条事项将一并建单派发：</p>' + rows;
+    updateCounts();
+  }
+
+  function goStep2() {
+    uploadPanel.hidden = true;
+    confirmPanel.hidden = true;
+    renderAll();
+    setStep(2);
+    itemsPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function goConfirm() {
+    DB.clearError(itemsError);
+    var err = validateEnabled();
+    if (err) {
+      DB.showError(itemsError, err.message);
+      if (err.index >= 0) {
+        var card = itemList.querySelector('[data-idx="' + err.index + '"]');
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
+    renderConfirm();
+    DB.clearError(dispatchError);
+    uploadPanel.hidden = true;
+    itemsPanel.hidden = true;
+    confirmPanel.hidden = false;
+    setStep(3);
+    confirmPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   function renderCandidates(res) {
-    candidates = res.candidates || [];
-    extractPanel.hidden = false;
-    extractNote.textContent = res.note || '';
-    candidateList.innerHTML = '';
-    candidateEmptyHint.hidden = candidates.length > 0;
-    candidates.forEach(function (c, idx) {
-      var tags = [];
-      if (c.suggested_type_name) tags.push('<span class="tag">建议类型：' + escapeHtml(c.suggested_type_name) + '</span>');
-      if (c.suggested_due_on) tags.push('<span class="tag">建议截止：' + escapeHtml(c.suggested_due_on) + '</span>');
-      if (c.owner_dept_name) tags.push('<span class="tag">主办：' + escapeHtml(c.owner_dept_name) + '</span>');
-      if (c.helper_dept_names && c.helper_dept_names.length) tags.push('<span class="tag">协办：' + escapeHtml(c.helper_dept_names.join('、')) + '</span>');
-      if (c.occurred_on) tags.push('<span class="tag">产生时间：' + escapeHtml(c.occurred_on) + '</span>');
-      var card = document.createElement('article');
-      card.className = 'candidate-card conf-' + (c.confidence || 'low');
-      card.innerHTML =
-        '<div class="candidate-head">' +
-          '<h3 class="candidate-title">' + escapeHtml(c.title || '未命名候选') + '</h3>' +
-          '<span class="confidence">置信度：' + confidenceLabel(c.confidence) + '</span>' +
-        '</div>' +
-        '<p class="candidate-desc">' + escapeHtml(c.description || '') + '</p>' +
-        '<div class="candidate-tags">' + tags.join('') + '</div>' +
-        '<div class="candidate-foot">' +
-          '<span class="candidate-excerpt">' + escapeHtml(c.source_excerpt || '') + '</span>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-use="' + idx + '">采用此条</button>' +
-        '</div>';
-      candidateList.appendChild(card);
-    });
-    if (candidates.length) setStep(2);
-    else { candidateEmptyHint.hidden = false; setStep(2); }
+    items = (res.candidates || []).map(itemFromCandidate);
+    if (!items.length) items.push(blankItem());
+    uploadPanel.hidden = true;
+    confirmPanel.hidden = true;
+    renderAll();
+    var note = res.note || '';
+    extractNoteBox.textContent = note;
+    extractNoteBox.hidden = !note;
+    setStep(2);
   }
 
   async function runExtract(file) {
     if (busy) return;
     DB.clearError(extractError);
-    applyTip.hidden = true;
+    uploadPanel.hidden = false;
+    itemsPanel.hidden = true;
+    confirmPanel.hidden = true;
+    setStep(1);
     var ext = (file.name.split('.').pop() || '').toLowerCase();
     if (allowedExts.indexOf(ext) < 0) {
       DB.showError(extractError, '仅支持上传 ' + allowedExts.join(' / ') + ' 格式的纪要文件');
@@ -243,122 +376,37 @@
       fd.append('file', file);
       fd.append('purpose', 'minutes');
       var up = await DB.form('POST', '/api/v1/files', fd);
-      setSourceFile(up);
+      sourceFileId = up.file_id;
+      sourceFileNameSync = up.name || '';
       showStatus('正在提取待办事项…');
       var res = await DB.api('POST', '/api/v1/minutes/extract', { file_id: up.file_id });
-      renderCandidates(res);
       showStatus('');
       setBusy(false);
+      renderCandidates(res);
+      itemsPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (e) {
       setBusy(false);
       showStatus('');
-      if (e.code === 'EXTRACT_FAILED') {
-        DB.showError(extractError, (e.message || '纪要提取失败') + '。纪要文件已保留，可直接在下方手工录入。');
-        setStep(2);
-        syncStepFromForm();
-        taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      } else {
-        DB.showError(extractError, e.message || '上传或提取失败，请重试');
-      }
+      DB.showError(extractError, (e.message || '上传或提取失败，请重试') + '。纪要文件已保留，可在下方手工录入或重新上传。');
+      if (!items.length) items = [blankItem()];
+      goStep2();
     }
   }
 
-  function updateReviewerHint() {
-    var deptId = el('fOwner').value;
-    reviewerHint.classList.remove('is-ok', 'is-warn');
-    if (!deptId) {
-      reviewerOk = false;
-      reviewerHint.textContent = '选择主办部门后显示审核人。';
-      return;
-    }
-    var rv = reviewerMap[deptId];
-    if (rv) {
-      reviewerOk = true;
-      reviewerHint.classList.add('is-ok');
-      reviewerHint.textContent = '审核人：' + rv.name + '（' + rv.source_label + '）。派发后将通知主办部门审核人指定经办人。';
-    } else {
-      reviewerOk = false;
-      reviewerHint.classList.add('is-warn');
-      reviewerHint.textContent = '该部门暂无有效审核人（负责人缺失或不唯一，且未指定审核人），请先到“配置”中指定审核人后再派发。';
-    }
-  }
-
-  function checkHelpers() {
-    var owner = el('fOwner').value;
-    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input'), function (cb) {
-      if (owner && cb.value === owner) cb.checked = false;
-    });
-  }
-
-  function applyCandidate(idx) {
-    var c = candidates[idx];
-    if (!c) return;
-    DB.clearError(formError);
-    el('fTitle').value = c.title || '';
-    el('fDescription').value = c.description || '';
-    // 来源优先使用已上传纪要文件名（去掉扩展名）
-    var src = sourceFileName.textContent ? sourceFileName.textContent.replace(/\.[A-Za-z0-9]+$/, '') : '';
-    if (!src) src = el('fSource').value;
-    el('fSource').value = src;
-    if (c.occurred_on) el('fOccurred').value = c.occurred_on;
-    if (c.suggested_due_on) el('fDue').value = c.suggested_due_on;
-    if (c.suggested_type_id) {
-      var typeSel = el('fType');
-      if (Array.prototype.some.call(typeSel.options, function (o) { return o.value === String(c.suggested_type_id); })) {
-        typeSel.value = String(c.suggested_type_id);
-      }
-    }
-    if (c.owner_dept_id) el('fOwner').value = String(c.owner_dept_id);
-    var helpers = (c.helper_dept_ids || []).map(String);
-    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input'), function (cb) {
-      cb.checked = (helpers.indexOf(cb.value) >= 0) && cb.value !== el('fOwner').value;
-    });
-    updateReviewerHint();
-    setStep(2);
-    syncStepFromForm();
-    applyTip.textContent = '已填入候选：' + (c.title || '') + '。请核对来源、类型、主协办部门与期限后，点击“确认派发”。';
-    applyTip.hidden = false;
-    taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
-
-  async function submitTask() {
+  async function dispatchAll() {
     if (busy) return;
-    DB.clearError(formError);
-    var title = el('fTitle').value.trim();
-    var typeId = el('fType').value;
-    var source = el('fSource').value.trim();
-    var occurred = el('fOccurred').value;
-    var due = el('fDue').value;
-    var owner = el('fOwner').value;
-    var desc = el('fDescription').value.trim();
-    if (!title) { DB.showError(formError, '请填写事项标题'); el('fTitle').focus(); return; }
-    if (!typeId) { DB.showError(formError, '请选择事项类型'); el('fType').focus(); return; }
-    if (!source) { DB.showError(formError, '请填写来源 / 依据'); el('fSource').focus(); return; }
-    if (!occurred) { DB.showError(formError, '请选择事项产生时间'); el('fOccurred').focus(); return; }
-    if (!due) { DB.showError(formError, '请选择截止日期'); el('fDue').focus(); return; }
-    if (due < occurred) { DB.showError(formError, '截止日期不能早于事项产生时间'); el('fDue').focus(); return; }
-    if (!owner) { DB.showError(formError, '请选择主办部门'); el('fOwner').focus(); return; }
-    setStep(3);
-    updateReviewerHint();
-    if (!reviewerOk) { DB.showError(formError, '该主办部门暂无有效审核人，请先在“配置”中指定审核人后再派发'); return; }
-    var helpers = [];
-    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input:checked'), function (cb) {
-      if (cb.value !== owner) helpers.push(Number(cb.value));
-    });
-    var payload = {
-      title: title, description: desc, source: source, occurred_on: occurred, due_on: due,
-      type_id: Number(typeId), owner_dept_id: Number(owner), helper_dept_ids: helpers,
-      source_file_id: sourceFileId
-    };
+    DB.clearError(dispatchError);
+    var err = validateEnabled();
+    if (err) { DB.showError(dispatchError, err.message); return; }
     busy = true;
-    DB.setBusy(submitBtn, true, '正在派发…');
+    DB.setBusy(dispatchBtn, true, '正在派发…');
     try {
-      var res = await DB.api('POST', '/api/v1/tasks', payload);
-      DB.go('/tasks/' + res.id, '已建单 ' + res.code + ' 并派发至主办部门，审核人：' + res.reviewer_name);
+      var res = await DB.api('POST', '/api/v1/tasks/batch', { items: payloadItems() });
+      DB.go('/ledger?stage=pending_assign', '已批量建单派发 ' + res.count + ' 条，已通知主办部门审核人指定经办人');
     } catch (e) {
       busy = false;
-      DB.setBusy(submitBtn, false);
-      DB.showError(formError, e.message || '建单失败，请稍后重试');
+      DB.setBusy(dispatchBtn, false);
+      DB.showError(dispatchError, e.message || '批量派发失败，请稍后重试');
     }
   }
 
@@ -378,45 +426,103 @@
   });
 
   el('skipUploadBtn').addEventListener('click', function () {
-    setStep(2);
-    syncStepFromForm();
-    taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    el('fTitle').focus();
+    if (!items.length) items.push(blankItem());
+    goStep2();
+    var first = itemList.querySelector('[data-field="title"]');
+    if (first) first.focus();
   });
 
-  candidateList.addEventListener('click', function (ev) {
-    var btn = ev.target.closest('[data-use]');
+  reuploadBtn.addEventListener('click', function () {
+    if (busy) return;
+    items = [];
+    sourceFileId = null;
+    sourceFileNameSync = '';
+    fileInput.value = '';
+    DB.clearError(extractError);
+    DB.clearError(extractNoteBox);
+    extractNoteBox.hidden = true;
+    showStatus('');
+    confirmPanel.hidden = true;
+    itemsPanel.hidden = true;
+    uploadPanel.hidden = false;
+    setStep(1);
+    uploadPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  el('addItemBtn').addEventListener('click', function () {
+    items.push(blankItem());
+    renderAll();
+    var last = itemList.querySelector('[data-idx="' + (items.length - 1) + '"]');
+    if (last) {
+      last.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      var t = last.querySelector('[data-field="title"]');
+      if (t) t.focus();
+    }
+  });
+
+  el('checkAllBtn').addEventListener('click', function () {
+    items.forEach(function (it) { it.enabled = true; });
+    renderAll();
+  });
+
+  el('uncheckAllBtn').addEventListener('click', function () {
+    items.forEach(function (it) { it.enabled = false; });
+    renderAll();
+  });
+
+  function onItemEdit(ev) {
+    var t = ev.target;
+    var card = t.closest ? t.closest('.item-card') : null;
+    if (!card) return;
+    var idx = Number(card.getAttribute('data-idx'));
+    var item = items[idx];
+    if (!item) return;
+    if (t.hasAttribute('data-helper')) {
+      var hid = Number(t.getAttribute('data-helper'));
+      if (t.checked) { if (item.helper_dept_ids.indexOf(hid) < 0) item.helper_dept_ids.push(hid); }
+      else item.helper_dept_ids = item.helper_dept_ids.filter(function (x) { return x !== hid; });
+      return;
+    }
+    var field = t.getAttribute('data-field');
+    if (!field) return;
+    if (field === 'enabled') {
+      item.enabled = t.checked;
+      card.classList.toggle('is-off', !item.enabled);
+      updateCounts();
+      return;
+    }
+    if (field === 'owner_dept_id') {
+      item.owner_dept_id = t.value ? Number(t.value) : null;
+      if (item.owner_dept_id) {
+        item.helper_dept_ids = item.helper_dept_ids.filter(function (x) { return x !== item.owner_dept_id; });
+        Array.prototype.forEach.call(card.querySelectorAll('[data-helper]'), function (cb) {
+          if (Number(cb.getAttribute('data-helper')) === item.owner_dept_id) cb.checked = false;
+        });
+      }
+      updateCardReviewer(card, item);
+      return;
+    }
+    if (field === 'type_id') { item.type_id = t.value ? Number(t.value) : null; return; }
+    item[field] = t.value;
+  }
+
+  itemList.addEventListener('input', onItemEdit);
+  itemList.addEventListener('change', onItemEdit);
+  itemList.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('[data-act="remove"]');
     if (!btn) return;
-    applyCandidate(Number(btn.getAttribute('data-use')));
+    var card = btn.closest('.item-card');
+    if (!card) return;
+    var idx = Number(card.getAttribute('data-idx'));
+    items.splice(idx, 1);
+    renderAll();
   });
 
-  el('removeSourceFile').addEventListener('click', function () {
-    setSourceFile(null);
-  });
-
-  el('fOwner').addEventListener('change', function () {
-    checkHelpers();
-    updateReviewerHint();
-    syncStepFromForm();
-  });
-
-  ['fTitle', 'fType', 'fSource', 'fOccurred', 'fDue', 'fDescription'].forEach(function (id) {
-    el(id).addEventListener('input', syncStepFromForm);
-    el(id).addEventListener('change', syncStepFromForm);
-  });
-
-  taskForm.addEventListener('focusin', function () {
-    if (currentStep === 1) setStep(2);
-    syncStepFromForm();
-  });
-
-  taskForm.addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    submitTask();
-  });
+  nextBtn.addEventListener('click', goConfirm);
+  backBtn.addEventListener('click', function () { goStep2(); });
+  dispatchBtn.addEventListener('click', dispatchAll);
 
   setStep(1);
-  updateReviewerHint();
 })();
 </script>
 {% endblock %}

@@ -197,7 +197,9 @@ def test_admin_actions_api_and_pages(client, conn):
     login(client, "zhangwei")
     r = client.get(f"/tasks/{t['id']}")
     assert r.status_code == 200
-    assert "改派审核人" in r.text and "更正事项信息" in r.text and "作废事项" in r.text
+    # 详情页只保留日常办理动作（指定经办人 / 更正 / 作废），不出现“改派审核人”这类人员配置入口
+    assert "指定经办人" in r.text and "更正事项信息" in r.text and "作废事项" in r.text
+    assert "改派审核人" not in r.text and 'id="reassignSelect"' not in r.text
     r = client.post(f"/api/v1/tasks/{t['id']}/actions", json={
         "action": "reassign_reviewer", "version": 1, "reviewer_id": "chenjie",
     })

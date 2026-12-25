@@ -1059,7 +1059,8 @@ def test_detail_amend_form_and_config_transfer_list_render(conn, client):
     r = client.get(f"/tasks/{tid}")
     assert r.status_code == 200
     assert 'id="amendAssignee"' in r.text and 'data-dept="11"' in r.text
-    assert 'id="transferSelect"' in r.text and 'id="reassignSelect"' in r.text
+    assert 'id="transferSelect"' in r.text
+    assert 'id="reassignSelect"' not in r.text and "改派审核人" not in r.text
     # 转交清单：经办人与审核人均停用；候选里出现工程管理部其他在职成员
     r = client.get("/admin/config", params={"tab": "roles"})
     assert r.status_code == 200

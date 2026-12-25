@@ -1058,7 +1058,44 @@ def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
         raise AppError(401, "UNAUTHENTICATED", "请先登录")
     if not actor["is_admin"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
+    v = _prepare_new_task(conn, data)
+    with db.tx(conn):
+        return _insert_new_task(conn, actor_id, actor["name"], v, now, notify)
 
+
+MAX_BATCH_TASKS = 50
+
+
+def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
+                       notify: bool = True) -> dict:
+    """一次会议纪要总体派发：先校验全部条目，再在同一事务内逐条建单（全成或全败）。"""
+    now = now or now_bj()
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
+    if not isinstance(items, (list, tuple)) or not items:
+        raise AppError(422, "VALIDATION_ERROR", "请至少保留一条要派发的事项")
+    if len(items) > MAX_BATCH_TASKS:
+        raise AppError(422, "VALIDATION_ERROR", f"单次最多批量派发 {MAX_BATCH_TASKS} 条事项")
+    prepared: list[dict] = []
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise AppError(422, "VALIDATION_ERROR", f"第 {idx} 条：数据格式不正确")
+        try:
+            prepared.append(_prepare_new_task(conn, item))
+        except AppError as exc:
+            raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}")
+    created: list[dict] = []
+    with db.tx(conn):
+        for v in prepared:
+            created.append(_insert_new_task(conn, actor_id, actor["name"], v, now, notify))
+    return {"items": created, "count": len(created)}
+
+
+def _prepare_new_task(conn, data: dict) -> dict:
+    """校验建单字段并解析审核人，返回入库所需的规范值（不写库）。"""
     title = _clean_text(data.get("title"), "事项标题", max_len=120)
     description = _clean_text(data.get("description"), "事项描述", required=False, max_len=2000)
     source = _clean_text(data.get("source"), "事项来源/依据", max_len=200)
@@ -1095,23 +1132,7 @@ def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
     if not owner or owner_dept_id == ROOT_DEPT_ID:
         raise AppError(422, "VALIDATION_ERROR", "主办部门不存在或不可选")
 
-    helper_raw = data.get("helper_dept_ids") or []
-    if not isinstance(helper_raw, (list, tuple)):
-        raise AppError(422, "VALIDATION_ERROR", "协办部门格式不正确")
-    helper_ids: list[int] = []
-    for h in helper_raw:
-        try:
-            hid = int(h)
-        except (TypeError, ValueError):
-            raise AppError(422, "VALIDATION_ERROR", "协办部门格式不正确")
-        if hid not in helper_ids:
-            helper_ids.append(hid)
-    for hid in helper_ids:
-        if hid == owner_dept_id:
-            raise AppError(422, "VALIDATION_ERROR", "协办部门不能与主办部门相同")
-        hd = conn.execute("SELECT * FROM departments WHERE dept_id = ? AND active = 1", (hid,)).fetchone()
-        if not hd or hid == ROOT_DEPT_ID:
-            raise AppError(422, "VALIDATION_ERROR", "协办部门不存在或不可选")
+    helper_ids = _parse_helper_ids(conn, data.get("helper_dept_ids") or [], owner_dept_id)
 
     reviewer = resolve_reviewer(conn, owner_dept_id)
     if not reviewer:
@@ -1120,26 +1141,38 @@ def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
             f"主办部门「{owner['name']}」负责人缺失或不唯一，请先在“配置”中指定审核人后再派发",
         )
 
-    with db.tx(conn):
-        code = _next_task_code(conn, now.date())
-        cur = conn.execute(
-            """INSERT INTO tasks (code, title, description, type_id, source, source_file_id,
-                                  occurred_on, due_on, owner_dept_id, reviewer_id, assignee_id,
-                                  stage, created_by, created_at, closed_at, version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_assign', ?, ?, NULL, 1)""",
-            (code, title, description, type_id, source, source_file_id, occurred_on.isoformat(),
-             due_on.isoformat(), owner_dept_id, reviewer["userid"], actor_id, to_iso(now)),
-        )
-        task_id = int(cur.lastrowid)
-        for hid in helper_ids:
-            conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
-        ev_note = f"建单并派发至{owner['name']}，审核人：{reviewer['name']}"
-        event_id = _insert_event(conn, task_id, "create", actor_id, ev_note, None, "pending_assign", now)
-        if notify:
-            _notify_for_event(conn, task_id, event_id, "create", actor["name"], now)
     return {
-        "id": task_id, "code": code, "stage": "pending_assign",
-        "reviewer_id": reviewer["userid"], "reviewer_name": reviewer["name"],
+        "title": title, "description": description, "source": source,
+        "occurred_on": occurred_on, "due_on": due_on, "type_id": type_id,
+        "source_file_id": source_file_id, "owner_dept_id": owner_dept_id,
+        "owner_name": owner["name"], "helper_ids": helper_ids, "reviewer": reviewer,
+    }
+
+
+def _insert_new_task(conn, actor_id: str, actor_name: str, v: dict, now: datetime,
+                     notify: bool = True) -> dict:
+    """在当前事务内插入一条新事项、协办部门、建单事件与通知。"""
+    code = _next_task_code(conn, now.date())
+    cur = conn.execute(
+        """INSERT INTO tasks (code, title, description, type_id, source, source_file_id,
+                              occurred_on, due_on, owner_dept_id, reviewer_id, assignee_id,
+                              stage, created_by, created_at, closed_at, version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_assign', ?, ?, NULL, 1)""",
+        (code, v["title"], v["description"], v["type_id"], v["source"], v["source_file_id"],
+         v["occurred_on"].isoformat(), v["due_on"].isoformat(), v["owner_dept_id"],
+         v["reviewer"]["userid"], actor_id, to_iso(now)),
+    )
+    task_id = int(cur.lastrowid)
+    for hid in v["helper_ids"]:
+        conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
+    ev_note = f"建单并派发至{v['owner_name']}，审核人：{v['reviewer']['name']}"
+    event_id = _insert_event(conn, task_id, "create", actor_id, ev_note, None, "pending_assign", now)
+    if notify:
+        _notify_for_event(conn, task_id, event_id, "create", actor_name, now)
+    return {
+        "id": task_id, "code": code, "title": v["title"], "stage": "pending_assign",
+        "owner_dept_id": v["owner_dept_id"], "owner_dept_name": v["owner_name"],
+        "reviewer_id": v["reviewer"]["userid"], "reviewer_name": v["reviewer"]["name"],
         "version": 1, "created_at": to_iso(now),
     }
 

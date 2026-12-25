@@ -146,20 +146,6 @@
         </div>
         {% endif %}
 
-        {% if 'reassign_reviewer' in acts %}
-        <div class="action-block">
-          <p class="action-lead">改派本事项审核人。目标须为主办部门在职成员或该部门指定审核人。</p>
-          <label class="field">
-            <span>新审核人</span>
-            <select class="select" id="reassignSelect">
-              <option value="">请选择审核人</option>
-              {% for m in t.reviewer_candidates %}<option value="{{ m.userid }}"{{ ' selected' if m.userid == t.reviewer_id }}>{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
-            </select>
-          </label>
-          <button type="button" class="btn btn-outline btn-block" id="reassignBtn">改派审核人</button>
-        </div>
-        {% endif %}
-
         {% if 'amend' in acts %}
         <details class="reject-box" id="amendBox">
           <summary>更正事项信息</summary>
@@ -239,7 +225,6 @@
     DB.clearError(errEl);
     if (payload.action === 'assign' && !payload.assignee_id) { DB.showError(errEl, '请选择经办人'); return; }
     if (payload.action === 'transfer' && !payload.assignee_id) { DB.showError(errEl, '请选择接收的经办人'); return; }
-    if (payload.action === 'reassign_reviewer' && !payload.reviewer_id) { DB.showError(errEl, '请选择新的审核人'); return; }
     if (payload.action === 'reject') {
       if (!(payload.note || '').trim()) { DB.showError(errEl, '退回原因必填，请写明需要补充或修改的内容'); return; }
       needConfirm = true;
@@ -271,10 +256,6 @@
   var transferBtn = document.getElementById('transferBtn');
   if (transferBtn) transferBtn.addEventListener('click', function () {
     run(transferBtn, { action: 'transfer', assignee_id: document.getElementById('transferSelect').value }, '已转交经办人');
-  });
-  var reassignBtn = document.getElementById('reassignBtn');
-  if (reassignBtn) reassignBtn.addEventListener('click', function () {
-    run(reassignBtn, { action: 'reassign_reviewer', reviewer_id: document.getElementById('reassignSelect').value }, '已改派审核人', true);
   });
   var amendOwner = document.getElementById('amendOwner');
   var amendAssignee = document.getElementById('amendAssignee');

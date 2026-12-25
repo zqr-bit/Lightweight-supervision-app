@@ -554,7 +554,7 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
             samples.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
     today = today_bj()
     ctx = base_ctx(request, user, active="new", banner_title="新建督办事项",
-                   banner_summary="上传会议纪要，核对提取结果，选择主协办部门与期限后确认派发。")
+                   banner_summary="上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
         "reviewer_json": reviewer_json,
@@ -884,6 +884,15 @@ def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict 
 def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
     res = workflow.create_task(conn, user["userid"], payload)
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return JSONResponse(res, status_code=201)
+
+
+@app.post("/api/v1/tasks/batch")
+def api_create_tasks_batch(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    res = workflow.create_tasks_batch(conn, user["userid"], payload.get("items"))
     if config.DEV_MODE:
         jobs.dispatch_pending(conn)
     return JSONResponse(res, status_code=201)
