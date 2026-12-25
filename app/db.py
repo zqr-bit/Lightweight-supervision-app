@@ -4,6 +4,7 @@
     python -m app.db init [--seed]   # 建表；--seed 同时写入本地演示数据（仅开发环境）
     python -m app.db seed            # 写入/追加演示数据（仅开发环境）
     python -m app.db reset           # 清空重建并写入演示数据（仅开发环境）
+    python -m app.db grant-admin UID # 授予成员管理员角色（生产首次部署引导首位管理员）
 """
 
 from __future__ import annotations
@@ -165,39 +166,49 @@ def migrate_db(conn: sqlite3.Connection | None = None) -> None:
         if version >= SCHEMA_VERSION and not _schema_needs_rebuild(conn):
             return
         conn.execute("PRAGMA foreign_keys = OFF")
-        _cleanup_legacy_rows(conn)
-        if _schema_needs_rebuild(conn):
-            schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
-            creates = {}
-            for stmt in schema_text.split(";"):
-                lines = [ln for ln in stmt.splitlines() if not ln.strip().startswith("--")]
-                text = "\n".join(lines).strip()
-                if text.upper().startswith("CREATE TABLE"):
-                    parts = text.replace("IF NOT EXISTS", "").split()
-                    table = parts[2]
-                    creates[table] = text
-            if "departments" in creates:
-                _rebuild_table(
-                    conn, "departments", creates["departments"],
-                    ["dept_id", "parent_id", "name", "sort", "active"],
-                )
-            if "tasks" in creates:
-                _rebuild_table(
-                    conn, "tasks", creates["tasks"],
-                    ["id", "code", "title", "description", "type_id", "source", "source_file_id",
-                     "occurred_on", "due_on", "owner_dept_id", "reviewer_id", "assignee_id",
-                     "stage", "created_by", "created_at", "closed_at", "version"],
-                )
-            if "files" in creates:
-                _rebuild_table(
-                    conn, "files", creates["files"],
-                    ["id", "storage_key", "name", "uploader_id", "purpose", "task_id",
-                     "size", "content_type", "created_at"],
-                )
-            for sql in _INDEX_SQL:
-                conn.execute(sql)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            # 整个迁移放在一个事务里：SQLite 的 DDL 可回滚，中途失败不会把旧库留在半迁移状态，
+            # 升级失败回滚旧版本时代码仍能打开原库。
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _cleanup_legacy_rows(conn)
+                if _schema_needs_rebuild(conn):
+                    schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+                    creates = {}
+                    for stmt in schema_text.split(";"):
+                        lines = [ln for ln in stmt.splitlines() if not ln.strip().startswith("--")]
+                        text = "\n".join(lines).strip()
+                        if text.upper().startswith("CREATE TABLE"):
+                            parts = text.replace("IF NOT EXISTS", "").split()
+                            table = parts[2]
+                            creates[table] = text
+                    if "departments" in creates:
+                        _rebuild_table(
+                            conn, "departments", creates["departments"],
+                            ["dept_id", "parent_id", "name", "sort", "active"],
+                        )
+                    if "tasks" in creates:
+                        _rebuild_table(
+                            conn, "tasks", creates["tasks"],
+                            ["id", "code", "title", "description", "type_id", "source", "source_file_id",
+                             "occurred_on", "due_on", "owner_dept_id", "reviewer_id", "assignee_id",
+                             "stage", "created_by", "created_at", "closed_at", "version"],
+                        )
+                    if "files" in creates:
+                        _rebuild_table(
+                            conn, "files", creates["files"],
+                            ["id", "storage_key", "name", "uploader_id", "purpose", "task_id",
+                             "size", "content_type", "created_at"],
+                        )
+                    for sql in _INDEX_SQL:
+                        conn.execute(sql)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
         fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_issues:
             raise RuntimeError(f"数据库迁移后仍存在外键问题：{fk_issues[:5]}")
@@ -312,6 +323,8 @@ def _main(argv=None) -> int:
     p_init.add_argument("--seed", action="store_true", help="同时写入本地演示数据（仅开发环境）")
     sub.add_parser("seed", help="写入演示数据（仅开发环境）")
     sub.add_parser("reset", help="清空并重建 + 演示数据（仅开发环境）")
+    p_grant = sub.add_parser("grant-admin", help="授予成员管理员角色（生产首次部署引导首位管理员）")
+    p_grant.add_argument("userid", help="成员 userid（需先同步通讯录或已有成员记录）")
     args = parser.parse_args(argv)
 
     if args.cmd == "init":
@@ -356,6 +369,28 @@ def _main(argv=None) -> int:
         finally:
             conn.close()
         return 0
+
+    if args.cmd == "grant-admin":
+        init_db()
+        conn = get_conn()
+        try:
+            user = conn.execute(
+                "SELECT userid, name, active FROM users WHERE userid = ?", (args.userid,)
+            ).fetchone()
+            if not user:
+                print(f"成员不存在: {args.userid}（请先同步通讯录，例如 python -m app.jobs sync-org）", file=sys.stderr)
+                return 1
+            if not user["active"]:
+                print(f"成员已停用，无法授权: {args.userid}", file=sys.stderr)
+                return 1
+            conn.execute(
+                "INSERT OR IGNORE INTO roles (userid, role, scope_dept_id) VALUES (?, 'admin', 0)",
+                (args.userid,),
+            )
+            print(f"已授予管理员角色: {user['name']}（{user['userid']}）")
+            return 0
+        finally:
+            conn.close()
     return 0
 
 

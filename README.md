@@ -60,7 +60,7 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 ├─ data/               SQLite 数据库、私有附件、模拟消息日志（不公开，已 .gitignore）
 ├─ samples/            内置示例纪要（周度 / 月度）
 ├─ scripts/take_screenshots.py   Playwright 验收截图脚本（24 张）
-├─ tests/              pytest 自动化测试（87 个用例）
+├─ tests/              pytest 自动化测试（105 个用例）
 └─ docs/               接口文档、待联调清单、screenshots/ 验收截图
 ```
 
@@ -112,6 +112,9 @@ python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管�
 | `tests/test_workflow.py` | 状态机流转、退回必填、转交条件、权限与可见范围、审核人解析 |
 | `tests/test_admin_actions.py` | 管理员代派、改派审核人、更正/作废、分管高管、详情提交时间 |
 | `tests/test_schema_migrate.py` | 旧库清洗后补齐外键与 CHECK |
+| `tests/test_db_cli.py` | `grant-admin` 授予首位管理员（幂等，不存在/停用成员拒绝） |
+| `tests/test_linux_deploy_script.py` | 部署脚本 env 合并：升级保留企微/域名/自定义端口，只强制 `APP_ENV=prod` |
+| `tests/test_frontend_interaction.py` | 建单步骤、中文文件选择控件、统计日说明、移动端主按钮 |
 | `tests/test_stats.py` | 统计口径（到期/闭环/按时/超期/未到期）、as_of 回看、部门归属不重复、可见范围 |
 | `tests/test_reminders.py` | 周期规则校验、去重、失败退避、销号停发、消息通知 |
 | `tests/test_notification_links.py` | 待办消息按动作落到填写 / 审核 / 统计页，登录后仍由后端鉴权 |
@@ -161,3 +164,12 @@ bash scripts/duban-deploy-v1.0.0.sh
 ```
 
 Linux 安装以 `APP_ENV=prod` 运行，不写入演示数据，并关闭无密码模拟登录。本地开发仍按上文默认 `APP_ENV=dev`。公网域名和企业微信密钥尚未配置时，`APP_BASE_URL`、`WECOM_*` 保持未设置。企业微信登录要等域名和密钥配好后才可用。升级会写入新的版本目录并保留上一版本，检查失败时回滚。
+
+安装后的配置与运维（`/opt/duban` 下）：
+
+| 操作 | 命令 / 位置 |
+| --- | --- |
+| 运行配置 | 编辑 `/opt/duban/env`（`APP_BASE_URL`、`WECOM_*`、`MAX_UPLOAD_MB` 等），重启 `bin/stop.sh && bin/start.sh` 生效 |
+| 管理命令 | `bin/run.sh app.jobs sync-org`、`bin/run.sh app.jobs reminders`、`bin/run.sh app.db grant-admin <userid>`（自动读取 env、定位当前版本目录，以 `APP_ENV=prod` 执行） |
+| 首次授权首位管理员 | 配置企微并 `bin/run.sh app.jobs sync-org` 同步通讯录后，执行 `bin/run.sh app.db grant-admin <企微userid>`；之后由该管理员在「配置 → 角色权限」维护其余角色 |
+| 升级 | 上传新自解包脚本，`--upgrade` 安装：写入新的 `releases/<版本-时间戳>` 目录并保留上一版本；健康检查或站点检查失败时自动切回上一版本并重启旧服务。已有 `env` 中的企微密钥、域名、自定义端口等配置会保留，仅强制 `APP_ENV=prod` |

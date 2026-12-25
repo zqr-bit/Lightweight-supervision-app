@@ -7,6 +7,8 @@ set -euo pipefail
 INSTALL_DIR="/opt/duban"
 BIND_HOST="127.0.0.1"
 BIND_PORT="8000"
+HOST_SET=0
+PORT_SET=0
 DRY_RUN=0
 UPGRADE=0
 START_APP=1
@@ -130,6 +132,33 @@ new_release_id() {
   printf '%s-%s-%s\n' "$DEPLOY_VERSION" "$stamp" "$suffix"
 }
 
+read_env_value() {
+  local key="$1" file="$2" line=""
+  [[ -f "$file" ]] || return 1
+  line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+  printf '%s\n' "${line#*=}"
+}
+
+# 升级时若未在命令行显式给出 --host/--port，沿用已有 env 中的监听地址与端口，
+# 保证健康检查、站点检查与实际启动使用的地址一致，也不会把自定义端口重置为默认值。
+adopt_existing_bind() {
+  local env_file="$INSTALL_DIR/env" value=""
+  [[ -f "$env_file" ]] || return 0
+  if [[ "$HOST_SET" -eq 0 ]]; then
+    value="$(read_env_value BIND_HOST "$env_file" || true)"
+    if [[ -n "$value" ]]; then
+      BIND_HOST="$value"
+    fi
+  fi
+  if [[ "$PORT_SET" -eq 0 ]]; then
+    value="$(read_env_value BIND_PORT "$env_file" || true)"
+    if [[ -n "$value" ]]; then
+      BIND_PORT="$value"
+    fi
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -149,11 +178,13 @@ while [[ $# -gt 0 ]]; do
     --host)
       [[ $# -ge 2 ]] || die "--host 需要地址"
       BIND_HOST="$2"
+      HOST_SET=1
       shift
       ;;
     --port)
       [[ $# -ge 2 ]] || die "--port 需要端口"
       BIND_PORT="$2"
+      PORT_SET=1
       shift
       ;;
     -h|--help)
@@ -489,28 +520,71 @@ prepare_storage() {
 
 write_env_file() {
   local env_file="$INSTALL_DIR/env"
-  local secret=""
-  if [[ -f "$env_file" ]] && grep -q '^APP_SECRET=' "$env_file"; then
-    secret="$(awk -F= '/^APP_SECRET=/{print substr($0,12); exit}' "$env_file")"
-  else
-    secret="$("$INSTALL_DIR/.venv/bin/python" -c 'import secrets; print(secrets.token_hex(32))')"
-  fi
-  cat > "$env_file" <<EOF
-# 经营督办运行环境。只由安装目录内的启动脚本读取。
-# Linux 安装固定为生产模式：关闭模拟登录，不写入演示数据。
-# APP_BASE_URL、WECOM_* 目前故意留空：公网域名和企业微信密钥尚未提供。
-APP_ENV=prod
-DATA_DIR=$INSTALL_DIR/data
-SAMPLES_DIR=$INSTALL_DIR/current/samples
-APP_SECRET=$secret
-BIND_HOST=$BIND_HOST
-BIND_PORT=$BIND_PORT
-# APP_BASE_URL=
-# WECOM_CORP_ID=
-# WECOM_AGENT_ID=
-# WECOM_SECRET=
-# WECOM_CONTACT_SECRET=
-EOF
+  # 已有 env 时只强制纠正 APP_ENV=prod，其余配置（APP_BASE_URL、WECOM_*、自定义端口、
+  # MAX_UPLOAD_MB 等）原样保留；显式传入的 --host/--port 才覆盖 BIND_HOST/BIND_PORT。
+  "$INSTALL_DIR/.venv/bin/python" - "$env_file" "$INSTALL_DIR" "$BIND_HOST" "$BIND_PORT" "$HOST_SET" "$PORT_SET" <<'PY'
+import secrets
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+install_dir, bind_host, bind_port, host_set, port_set = sys.argv[2:8]
+host_set = host_set == "1"
+port_set = port_set == "1"
+lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+if lines and lines[-1] == "":
+    lines = lines[:-1]
+fresh = not env_path.exists() or not any(ln.strip() and not ln.lstrip().startswith("#") for ln in lines)
+if fresh:
+    lines = [
+        "# 经营督办运行环境。只由安装目录内的启动脚本读取。",
+        "# Linux 安装固定为生产模式：关闭模拟登录，不写入演示数据。",
+        "# APP_BASE_URL、WECOM_* 默认留空；在下方填写后执行 bin/stop.sh && bin/start.sh 生效，升级时会保留。",
+    ]
+
+
+def find(key):
+    for i, line in enumerate(lines):
+        if line.startswith(key + "="):
+            return i
+    return -1
+
+
+def ensure(key, value, force=False):
+    i = find(key)
+    if i >= 0:
+        if force:
+            lines[i] = f"{key}={value}"
+        return lines[i].split("=", 1)[1].strip()
+    lines.append(f"{key}={value}")
+    return value
+
+
+ensure("APP_ENV", "prod", force=True)
+ensure("DATA_DIR", str(Path(install_dir) / "data"))
+ensure("SAMPLES_DIR", str(Path(install_dir) / "current" / "samples"))
+
+secret = ""
+secret_i = find("APP_SECRET")
+if secret_i >= 0:
+    secret = lines[secret_i].split("=", 1)[1].strip()
+if not secret:
+    lines = [ln for ln in lines if not ln.startswith("APP_SECRET=")]
+    lines.append(f"APP_SECRET={secrets.token_hex(32)}")
+
+ensure("BIND_HOST", bind_host, force=host_set)
+ensure("BIND_PORT", bind_port, force=port_set)
+
+if fresh:
+    lines += [
+        "# APP_BASE_URL=",
+        "# WECOM_CORP_ID=",
+        "# WECOM_AGENT_ID=",
+        "# WECOM_SECRET=",
+        "# WECOM_CONTACT_SECRET=",
+    ]
+env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
 }
 
 write_runtime_files() {
@@ -600,6 +674,35 @@ fi
 rm -f "$PID_FILE"
 EOF
   chmod 755 "$INSTALL_DIR/bin/stop.sh"
+
+  cat > "$INSTALL_DIR/bin/run.sh" <<'EOF'
+#!/usr/bin/env bash
+# 以生产环境执行一次管理命令，自动读取 env 并定位当前版本目录。
+# 用法: bin/run.sh app.jobs sync-org | app.db grant-admin <userid> | app.jobs reminders
+set -euo pipefail
+if [[ $# -lt 1 ]]; then
+  echo "用法: $0 <模块> [参数...]，例如: $0 app.jobs sync-org" >&2
+  exit 2
+fi
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ENV_FILE="$ROOT/env"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+export APP_ENV=prod
+APP_ROOT="$ROOT/current"
+if [[ -f "$ROOT/run/candidate-version" ]]; then
+  APP_ROOT="$ROOT/releases/$(cat "$ROOT/run/candidate-version")"
+fi
+export DATA_DIR="${DATA_DIR:-$ROOT/data}"
+export SAMPLES_DIR="$APP_ROOT/samples"
+cd "$APP_ROOT"
+exec "$ROOT/.venv/bin/python" -m "$@"
+EOF
+  chmod 755 "$INSTALL_DIR/bin/run.sh"
 }
 
 prepare_data() {
@@ -749,6 +852,7 @@ rollback_if_needed() {
   fi
   if [[ -n "$PREVIOUS_RELEASE" && -d "$PREVIOUS_RELEASE" ]]; then
     ln -sfn "$PREVIOUS_RELEASE" "$INSTALL_DIR/current" || true
+    printf '%s\n' "$(basename "$PREVIOUS_RELEASE")" > "$INSTALL_DIR/VERSION" || true
     err "已恢复到上一版本目录: $PREVIOUS_RELEASE"
     if [[ "$START_APP" -eq 1 && "$OLD_STOPPED" -eq 1 ]]; then
       if "$INSTALL_DIR/bin/start.sh" 9>&- && wait_health; then
@@ -782,11 +886,18 @@ print_finish_notes() {
 - 数据库: $INSTALL_DIR/data/app.db
 - 启动: $INSTALL_DIR/bin/start.sh
 - 停止: $INSTALL_DIR/bin/stop.sh
+- 管理命令: $INSTALL_DIR/bin/run.sh <模块> [参数]
 - 访问地址: http://${BIND_HOST}:${BIND_PORT}
 
 本次安装以 APP_ENV=prod 运行，未写入演示数据，模拟登录已关闭。
 APP_BASE_URL、WECOM_CORP_ID、WECOM_AGENT_ID、WECOM_SECRET、WECOM_CONTACT_SECRET 仍未配置。
 企业微信登录在配置公网域名和上述密钥之前不可用。
+
+后续步骤：
+1) 编辑 $INSTALL_DIR/env，填写 APP_BASE_URL 与 WECOM_* 后重启：$INSTALL_DIR/bin/stop.sh && $INSTALL_DIR/bin/start.sh
+2) 同步通讯录：$INSTALL_DIR/bin/run.sh app.jobs sync-org
+3) 授予首位管理员：$INSTALL_DIR/bin/run.sh app.db grant-admin <企微userid>
+   之后由该管理员在页面「配置 → 角色权限」维护其余角色。
 EOF
 }
 
@@ -804,6 +915,8 @@ main() {
     do_pack
     return 0
   fi
+
+  adopt_existing_bind
 
   if ! preflight; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
