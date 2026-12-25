@@ -2,7 +2,7 @@
 {% block title %}新建督办事项{% endblock %}
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
-  <li class="step is-active" data-step="1"><span class="step-no">1</span>上传纪要并提取</li>
+  <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传纪要并提取</li>
   <li class="step" data-step="2"><span class="step-no">2</span>核对并补全事项信息</li>
   <li class="step" data-step="3"><span class="step-no">3</span>确认派发</li>
 </ol>
@@ -14,7 +14,11 @@
   </div>
   <div class="panel-body">
     <div class="upload-row">
-      <input class="input file-input" type="file" id="minutesFile" accept=".pdf,.docx,.txt,.md" aria-label="选择纪要文件">
+      <div class="file-picker">
+        <input class="file-input-native" type="file" id="minutesFile" accept=".pdf,.docx,.txt,.md" aria-label="选择纪要文件">
+        <label class="btn btn-outline file-picker-btn" for="minutesFile">选择文件</label>
+        <span class="file-picker-name" data-empty="未选择文件">未选择文件</span>
+      </div>
       <button type="button" class="btn btn-primary" id="extractBtn">上传并提取</button>
     </div>
     <div class="inline-info" id="extractStatus" hidden></div>
@@ -135,12 +139,27 @@
   var reviewerHint = el('reviewerHint'), submitBtn = el('submitBtn');
   var taskForm = el('taskForm'), taskFormPanel = el('taskFormPanel');
 
+  var currentStep = 1;
+
+  function formReady() {
+    return !!(el('fTitle').value.trim() && el('fType').value && el('fSource').value.trim()
+      && el('fOccurred').value && el('fDue').value && el('fOwner').value);
+  }
+
   function setStep(n) {
+    currentStep = n;
     Array.prototype.forEach.call(document.querySelectorAll('#steps .step'), function (li) {
       var s = Number(li.getAttribute('data-step'));
       li.classList.toggle('is-done', s < n);
       li.classList.toggle('is-active', s === n);
+      if (s === n) li.setAttribute('aria-current', 'step');
+      else li.removeAttribute('aria-current');
     });
+  }
+
+  function syncStepFromForm() {
+    if (currentStep < 2) return;
+    setStep(formReady() ? 3 : 2);
   }
 
   function showStatus(text) {
@@ -236,6 +255,7 @@
       if (e.code === 'EXTRACT_FAILED') {
         DB.showError(extractError, (e.message || '纪要提取失败') + '。纪要文件已保留，可直接在下方手工录入。');
         setStep(2);
+        syncStepFromForm();
         taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
         DB.showError(extractError, e.message || '上传或提取失败，请重试');
@@ -295,6 +315,7 @@
     });
     updateReviewerHint();
     setStep(2);
+    syncStepFromForm();
     applyTip.textContent = '已填入候选：' + (c.title || '') + '。请核对来源、类型、主协办部门与期限后，点击“确认派发”。';
     applyTip.hidden = false;
     taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -317,6 +338,7 @@
     if (!due) { DB.showError(formError, '请选择截止日期'); el('fDue').focus(); return; }
     if (due < occurred) { DB.showError(formError, '截止日期不能早于事项产生时间'); el('fDue').focus(); return; }
     if (!owner) { DB.showError(formError, '请选择主办部门'); el('fOwner').focus(); return; }
+    setStep(3);
     updateReviewerHint();
     if (!reviewerOk) { DB.showError(formError, '该主办部门暂无有效审核人，请先在“配置”中指定审核人后再派发'); return; }
     var helpers = [];
@@ -357,6 +379,7 @@
 
   el('skipUploadBtn').addEventListener('click', function () {
     setStep(2);
+    syncStepFromForm();
     taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
     el('fTitle').focus();
   });
@@ -374,6 +397,17 @@
   el('fOwner').addEventListener('change', function () {
     checkHelpers();
     updateReviewerHint();
+    syncStepFromForm();
+  });
+
+  ['fTitle', 'fType', 'fSource', 'fOccurred', 'fDue', 'fDescription'].forEach(function (id) {
+    el(id).addEventListener('input', syncStepFromForm);
+    el(id).addEventListener('change', syncStepFromForm);
+  });
+
+  taskForm.addEventListener('focusin', function () {
+    if (currentStep === 1) setStep(2);
+    syncStepFromForm();
   });
 
   taskForm.addEventListener('submit', function (ev) {
@@ -381,6 +415,7 @@
     submitTask();
   });
 
+  setStep(1);
   updateReviewerHint();
 })();
 </script>

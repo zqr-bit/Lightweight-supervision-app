@@ -40,7 +40,11 @@
           <span class="upload-hint">可上传多个文件，单个不超过 {{ max_mb }} MB（验收报告、现场照片、台账截图、签报等）</span>
         </div>
         <div class="upload-row">
-          <input class="input file-input" type="file" id="proofFile" multiple aria-label="选择证明附件">
+          <div class="file-picker">
+            <input class="file-input-native" type="file" id="proofFile" multiple aria-label="选择证明附件">
+            <label class="btn btn-outline file-picker-btn" for="proofFile">选择文件</label>
+            <span class="file-picker-name" data-empty="未选择文件">未选择文件</span>
+          </div>
           <button type="button" class="btn btn-outline" id="uploadBtn">上传附件</button>
         </div>
         <p class="form-hint" id="proofEmpty">尚未上传证明附件。申请闭环至少需要 1 份证明附件。</p>
@@ -162,6 +166,7 @@
         DB.setBusy(uploadBtn, false);
       }
       input.value = '';
+      input.dispatchEvent(new Event('change'));
     });
   }
 
