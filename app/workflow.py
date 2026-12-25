@@ -47,6 +47,7 @@ DISPLAY_STATUS_LABELS = {
     "overdue_open": "超期推进中",
     "on_time_closed": "按时关闭",
     "late_closed": "超期关闭",
+    "cancelled": "已作废",
 }
 
 ACTION_LABELS = {
@@ -197,6 +198,21 @@ def dept_members(conn, dept_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def reviewer_candidates(conn, dept_id: int) -> list[dict]:
+    """可担任该部门审核人的成员：部门在职成员 + 该部门指定审核人（去重，与 _active_dept_member 口径一致）。"""
+    members = dept_members(conn, dept_id)
+    seen = {m["userid"] for m in members}
+    rows = conn.execute(
+        """SELECT u.userid, u.name, u.position FROM roles r JOIN users u ON u.userid = r.userid
+           WHERE r.role = 'reviewer' AND r.scope_dept_id = ? AND u.active = 1 ORDER BY u.userid""",
+        (dept_id,),
+    ).fetchall()
+    for r in rows:
+        if r["userid"] not in seen:
+            members.append({"userid": r["userid"], "name": r["name"], "position": r["position"], "is_leader": 0})
+    return members
+
+
 def resolve_reviewer(conn, dept_id: int) -> dict | None:
     """确定部门审核人（主办负责人）：
     1) 部门恰有一位在职负责人 -> 该负责人；
@@ -303,6 +319,8 @@ def related_clause(conn, user: dict) -> tuple[str, list]:
 
 
 CLOSE_REJECT_STAGES = ("dept_review", "final_review")
+# 不改变“退回待补充”状态的说明类动作：管理员更正、改派审核人、转交经办人
+NEUTRAL_MODE_ACTIONS = ("amend", "reassign_reviewer", "transfer")
 
 
 def fill_mode_for_event(last_event: dict | None) -> str:
@@ -316,9 +334,26 @@ def fill_href(task_id: int, last_event: dict | None) -> str:
     return f"/tasks/{task_id}/fill?mode={fill_mode_for_event(last_event)}"
 
 
+def pending_reject_event(mode_event: dict | None, stage: str) -> dict | None:
+    """当前是否仍处于“退回待补充”：最近一条推进类事件为退回，且事项未销号、未作废。
+
+    更正、改派审核人、转交不会消除退回状态，避免管理员更正后经办人看不到退回原因或默认进入错误的填报模式。
+    """
+    if not mode_event or stage in TERMINAL_STAGES:
+        return None
+    return mode_event if mode_event.get("action") == "reject" else None
+
+
 FILL_NOTIFY_KINDS = ("assigned", "progress_confirmed", "rejected")
 REVIEW_NOTIFY_KINDS = ("progress_todo", "dept_review_todo", "final_review_todo")
 REMIND_NOTIFY_KINDS = ("remind_regular", "remind_upcoming", "remind_overdue")
+# 待办类通知只在对应阶段有效；阶段推进后尚未发出的旧待办通知作废，不再发送
+TODO_STAGE_BY_KIND = {
+    "assign_todo": "pending_assign",
+    "progress_todo": "progress_review",
+    "dept_review_todo": "dept_review",
+    "final_review_todo": "final_review",
+}
 
 
 def can_view_stats(user: dict | None) -> bool:
@@ -339,10 +374,15 @@ def notification_path(conn, task: dict, recipient_id: str, kind: str,
     user = user_context(conn, recipient_id)
     detail = f"/tasks/{tid}"
     review = f"/tasks/{tid}/review"
-    fill = fill_href(tid, last_event)
+    pending_reject = None
+    if stage == "working":
+        mode_event = _last_meaningful_events_map(conn, [tid]).get(tid)
+        pending_reject = pending_reject_event(mode_event, stage)
+    fill = fill_href(tid, pending_reject)
 
     if kind in FILL_NOTIFY_KINDS:
-        return fill
+        # 填写类通知只在推进中落到填写页；转交发生在审核阶段时回详情页，避免填写页再跳转
+        return fill if stage == "working" else detail
     if kind in REVIEW_NOTIFY_KINDS:
         return review
     if kind == "closed_notice":
@@ -361,6 +401,14 @@ def notification_path(conn, task: dict, recipient_id: str, kind: str,
 def notification_link(conn, task: dict, recipient_id: str, kind: str,
                       last_event: dict | None = None) -> str:
     return config.BASE_URL + notification_path(conn, task, recipient_id, kind, last_event)
+
+
+def notification_fallback_link(conn, task: dict, recipient_id: str) -> str:
+    """说明类通知（如“不再担任审核人 / 经办人”）的落地链接：仍可查看进入详情，否则回首页。"""
+    user = user_context(conn, recipient_id)
+    if user and can_view_task(conn, user, task):
+        return config.BASE_URL + f"/tasks/{int(task['id'])}"
+    return config.BASE_URL + "/"
 
 
 def pending_assign_count(conn, user: dict | None = None) -> int:
@@ -537,6 +585,27 @@ def _last_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
     return out
 
 
+def _last_meaningful_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
+    """每个事项最近一条推进类事件（忽略更正、改派审核人、转交等说明类动作）。"""
+    out: dict[int, dict] = {}
+    if not task_ids:
+        return out
+    ph = ",".join("?" * len(task_ids))
+    skip = ",".join("?" * len(NEUTRAL_MODE_ACTIONS))
+    rows = conn.execute(
+        f"""SELECT e.*, u.name AS actor_name FROM events e JOIN users u ON u.userid = e.actor_id
+            WHERE e.id IN (
+                SELECT MAX(e2.id) FROM events e2
+                WHERE e2.task_id IN ({ph}) AND e2.action NOT IN ({skip})
+                GROUP BY e2.task_id
+            )""",
+        [*task_ids, *NEUTRAL_MODE_ACTIONS],
+    ).fetchall()
+    for r in rows:
+        out[r["task_id"]] = dict(r)
+    return out
+
+
 def reminder_rule(task_or_type: dict) -> dict:
     raw = task_or_type.get("type_reminder_json") or task_or_type.get("reminder_json") or "{}"
     if isinstance(raw, str):
@@ -559,7 +628,7 @@ def deadline_info(task: dict, today: date | None = None) -> dict:
     rule = reminder_rule(task)
     lead_days = int(rule.get("lead_days", 3) or 0)
     if stage == "cancelled":
-        return {"display_status": "open", "display_status_label": "已作废",
+        return {"display_status": "cancelled", "display_status_label": "已作废",
                 "deadline_class": "normal", "deadline_text": "已作废",
                 "overdue_days": 0, "days_left": None, "closed_date": None, "closed_late_days": None}
     if stage == "closed" and task.get("closed_at"):
@@ -592,17 +661,16 @@ def deadline_info(task: dict, today: date | None = None) -> dict:
             "overdue_days": 0, "days_left": delta, "closed_date": None, "closed_late_days": None}
 
 
-def primary_action(user: dict, task: dict, allowed: list[str], last_event: dict | None) -> dict:
+def primary_action(user: dict, task: dict, allowed: list[str], pending_reject: dict | None = None) -> dict:
     """给首页每一行一个明确动作（文案 + 跳转）。"""
     tid = task["id"]
     if "assign" in allowed:
         return {"action": "assign", "label": "指定经办人", "href": f"/tasks/{tid}#action", "primary": True}
     if task["stage"] == "working" and task["assignee_id"] == user["userid"]:
-        href = fill_href(tid, last_event)
-        if last_event and last_event["action"] == "reject":
-            action = "submit_close" if fill_mode_for_event(last_event) == "close" else "report"
-            return {"action": action, "label": "补充材料", "href": href, "primary": True}
-        return {"action": "report", "label": "填报进度", "href": href, "primary": True}
+        if pending_reject:
+            action = "submit_close" if fill_mode_for_event(pending_reject) == "close" else "report"
+            return {"action": action, "label": "补充材料", "href": fill_href(tid, pending_reject), "primary": True}
+        return {"action": "report", "label": "填报进度", "href": fill_href(tid, None), "primary": True}
     if "confirm_progress" in allowed:
         return {"action": "confirm_progress", "label": "确认进度", "href": f"/tasks/{tid}/review", "primary": True}
     if "approve_dept" in allowed:
@@ -613,7 +681,7 @@ def primary_action(user: dict, task: dict, allowed: list[str], last_event: dict 
 
 
 def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user: dict,
-                  today: date | None = None) -> dict:
+                  today: date | None = None, pending_reject: dict | None = None) -> dict:
     t = dict(task)
     t.pop("type_reminder_json", None)
     t["helper_depts"] = helpers
@@ -623,9 +691,10 @@ def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user
     t["stage_label"] = STAGE_LABELS[task["stage"]]
     allowed = allowed_actions(None, user, task)
     t["allowed_actions"] = allowed
-    t["my_action"] = primary_action(user, task, allowed, last_event)
+    t["my_action"] = primary_action(user, task, allowed, pending_reject)
     t["last_event_action"] = last_event["action"] if last_event else None
-    t["latest_reject_note"] = (last_event.get("note") or "") if (last_event and last_event["action"] == "reject") else None
+    t["reject_pending"] = bool(pending_reject)
+    t["latest_reject_note"] = (pending_reject.get("note") or "") if pending_reject else None
     t["is_overdue"] = t["display_status"] == "overdue_open" and task["stage"] not in TERMINAL_STAGES
     t["created_date"] = task["created_at"][:10]
     return t
@@ -667,7 +736,13 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
         raise AppError(403, "FORBIDDEN", "你没有权限查看该事项")
     events = list_events(conn, task_id)
     last_event = events[-1] if events else None
-    t = decorate_task(task, helpers, last_event, user, today)
+    mode_event = None
+    for e in reversed(events):
+        if e["action"] not in NEUTRAL_MODE_ACTIONS:
+            mode_event = e
+            break
+    pending_reject = pending_reject_event(mode_event, task["stage"])
+    t = decorate_task(task, helpers, last_event, user, today, pending_reject)
     t["events"] = events
     t["reviewer_active"] = bool(task["reviewer_active"])
     # 最新进展（最近一次填报或闭环申请）
@@ -680,14 +755,14 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
             }
             break
     t["latest_note"] = latest_note
-    # 当前有效的退回（最新事件为退回且事项未销号）
+    # 当前有效的退回（最近一条推进类事件为退回且事项未终结；更正 / 改派 / 转交后仍保持）
     t["latest_reject"] = None
-    if events and events[-1]["action"] == "reject" and task["stage"] != "closed":
-        le = events[-1]
+    if pending_reject:
+        le = pending_reject
         t["latest_reject"] = {"note": le["note"], "actor_name": le["actor_name"],
                               "time_text": le["created_at"][5:16].replace("T", " "),
                               "from_stage": le.get("from_stage")}
-    t["fill_mode"] = fill_mode_for_event(last_event)
+    t["fill_mode"] = fill_mode_for_event(pending_reject)
     t["source_file"] = None
     if task.get("source_file_id"):
         f = conn.execute("SELECT id, name FROM files WHERE id = ?", (task["source_file_id"],)).fetchone()
@@ -697,7 +772,22 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
     if "assign" in t["allowed_actions"] or "transfer" in t["allowed_actions"]:
         assignees = dept_members(conn, task["owner_dept_id"])
     t["assignees"] = assignees
-    t["reviewer_candidates"] = dept_members(conn, task["owner_dept_id"]) if "reassign_reviewer" in t["allowed_actions"] else []
+    t["reviewer_candidates"] = (
+        [m for m in reviewer_candidates(conn, task["owner_dept_id"]) if m["userid"] != task["reviewer_id"]]
+        if "reassign_reviewer" in t["allowed_actions"] else []
+    )
+    # 更正表单可选的经办人（全部部门在职成员，前端按所选主办部门过滤）
+    t["amend_assignees"] = []
+    if "amend" in t["allowed_actions"] and task.get("assignee_id"):
+        rows = conn.execute(
+            """SELECT m.dept_id, d.name AS dept_name, u.userid, u.name, u.position, m.is_leader
+               FROM memberships m JOIN users u ON u.userid = m.userid
+               JOIN departments d ON d.dept_id = m.dept_id
+               WHERE u.active = 1 AND d.active = 1 AND m.dept_id != ?
+               ORDER BY d.sort, m.is_leader DESC, u.userid""",
+            (ROOT_DEPT_ID,),
+        ).fetchall()
+        t["amend_assignees"] = [dict(r) for r in rows]
     last_submit = None
     for e in reversed(events):
         if e["action"] == "submit_close":
@@ -762,6 +852,7 @@ BUCKET_LABELS = {
     "late_closed": "超期关闭事项",
     "open": "推进中事项（未到期）",
     "not_due": "尚未到期事项",
+    "overdue": "当前超期未闭环事项（实时）",
 }
 
 
@@ -815,7 +906,12 @@ def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None
     ids = [t["id"] for t in tasks]
     helpers = _helpers_map(conn, ids)
     last_events = _last_events_map(conn, ids)
-    items = [decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today) for t in tasks]
+    mode_events = _last_meaningful_events_map(conn, ids)
+    items = [
+        decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today,
+                      pending_reject_event(mode_events.get(t["id"]), t["stage"]))
+        for t in tasks
+    ]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -893,7 +989,8 @@ def _msg(task: dict, line: str, link: str) -> str:
 
 
 def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name: str,
-                      now: datetime, note: str = "", new_assignee: str | None = None) -> None:
+                      now: datetime, note: str = "", new_assignee: str | None = None,
+                      assignee_changed: bool = False) -> None:
     task = _fetch_task_row(conn, task_id)
     last_event = _last_events_map(conn, [task_id]).get(task_id)
     admin_ids = list_active_admins(conn)
@@ -929,14 +1026,24 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
         send(task["assignee_id"], "closed_notice", "已复核通过并正式销号。")
         send(task["reviewer_id"], "closed_notice", "已复核通过并正式销号。")
     elif action == "reject":
-        excerpt = note if len(note) <= 80 else note[:80] + "…"
-        send(task["assignee_id"], "rejected", f"闭环材料被退回：{excerpt}。请补充后重新提交。")
+        excerpt = (note or "").strip()
+        if len(excerpt) > 80:
+            excerpt = excerpt[:80] + "…"
+        if excerpt and excerpt[-1] not in "。！？.!?…":
+            excerpt += "。"
+        from_stage = (last_event or {}).get("from_stage")
+        if from_stage in CLOSE_REJECT_STAGES:
+            send(task["assignee_id"], "rejected", f"闭环材料被退回：{excerpt}请补充后重新提交。")
+        else:
+            send(task["assignee_id"], "rejected", f"填报进度被退回：{excerpt}请补充后重新填报。")
     elif action == "reassign_reviewer":
         send(task["reviewer_id"], "reviewer_reassigned", "您已被指定为该事项审核人，请按当前阶段办理。")
     elif action == "amend":
         send(task["reviewer_id"], "task_amended", "事项信息已更正，请按最新内容办理。")
-        if new_assignee:
-            send(task["assignee_id"], "task_amended", "事项信息已更正，请按最新内容办理。")
+        if new_assignee or assignee_changed:
+            line = ("您已被调整为经办人，事项信息已更正，请按最新内容办理。" if assignee_changed
+                    else "事项信息已更正，请按最新内容办理。")
+            send(task["assignee_id"], "task_amended", line)
     elif action == "cancel":
         send(task["assignee_id"], "task_cancelled", "该事项已作废，无需继续办理。")
         send(task["reviewer_id"], "task_cancelled", "该事项已作废，无需继续办理。")
@@ -1287,13 +1394,34 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                     owner_changed = True
                     updates["owner_dept_id"] = owner_dept_id
                     changes.append("主办部门")
-                    if task.get("assignee_id"):
-                        member = conn.execute(
-                            "SELECT 1 FROM memberships WHERE userid = ? AND dept_id = ?",
-                            (task["assignee_id"], owner_dept_id),
-                        ).fetchone()
-                        if not member:
-                            raise AppError(422, "VALIDATION_ERROR", "当前经办人不属于新的主办部门，请先调整经办人或保持原主办部门")
+            # 经办人更正：可同时指定主办部门在职成员为新经办人；改主办部门时原经办人不属于新部门则必须同时指定
+            assignee_changed = False
+            requested_assignee = payload.get("assignee_id")
+            if requested_assignee not in (None, ""):
+                if not isinstance(requested_assignee, str):
+                    raise AppError(422, "VALIDATION_ERROR", "经办人参数不正确")
+                if not task.get("assignee_id"):
+                    raise AppError(422, "VALIDATION_ERROR", "事项尚未指定经办人，请使用“指定经办人”")
+            if task.get("assignee_id"):
+                current_in_dept = True
+                if owner_changed:
+                    current_in_dept = bool(conn.execute(
+                        "SELECT 1 FROM memberships WHERE userid = ? AND dept_id = ?",
+                        (task["assignee_id"], owner_dept_id),
+                    ).fetchone())
+                if requested_assignee and requested_assignee != task["assignee_id"]:
+                    target = get_user(conn, requested_assignee)
+                    if not target or not target["active"]:
+                        raise AppError(422, "VALIDATION_ERROR", "经办人不存在或已停用")
+                    if not conn.execute("SELECT 1 FROM memberships WHERE userid = ? AND dept_id = ?",
+                                        (requested_assignee, owner_dept_id)).fetchone():
+                        raise AppError(422, "VALIDATION_ERROR", "经办人须为主办部门在职成员")
+                    updates["assignee_id"] = requested_assignee
+                    changes.append(f"经办人改为{target['name']}")
+                    assignee_changed = True
+                elif owner_changed and not current_in_dept:
+                    raise AppError(422, "VALIDATION_ERROR",
+                                   "当前经办人不属于新的主办部门，请同时指定新主办部门的经办人（assignee_id）")
             helper_ids = None
             current_helpers = get_helper_dept_ids(conn, task_id)
             if "helper_dept_ids" in payload:
@@ -1328,6 +1456,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             new_assignee_name = task.get("assignee_name")
             updates["_helper_ids"] = helper_ids
             updates["_old_reviewer_id"] = task["reviewer_id"]
+            updates["_old_assignee_id"] = task["assignee_id"] if assignee_changed else None
         elif action == "cancel":
             ev_note = _clean_text(note, "作废原因", max_len=1000)
             new_stage = "cancelled"
@@ -1335,6 +1464,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
 
         helper_ids_update = updates.pop("_helper_ids", None) if action == "amend" else None
         old_reviewer_id = updates.pop("_old_reviewer_id", None) if action == "amend" else None
+        old_assignee_id = updates.pop("_old_assignee_id", None) if action == "amend" else None
 
         new_version = task["version"] + 1
         set_parts = ["stage = ?", "version = ?"]
@@ -1352,25 +1482,52 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         for fid in link_files:
             conn.execute("INSERT INTO event_files (event_id, file_id) VALUES (?, ?)", (event_id, fid))
 
+        # 销号 / 作废即停：取消该事项此前尚未发出的全部通知（本次动作新产生的通知随后写入）
         if action in ("approve_final", "cancel"):
-            # 销号 / 作废即停：取消该事项尚未发出的各类提醒
             conn.execute(
                 """UPDATE notifications SET status = 'cancelled', last_error = ?
-                   WHERE task_id = ? AND status IN ('pending', 'failed') AND kind LIKE 'remind_%'""",
+                   WHERE task_id = ? AND status IN ('pending', 'failed')""",
                 ("task_closed" if action == "approve_final" else "task_cancelled", task_id),
             )
+        else:
+            # 阶段推进后，尚未发出的旧阶段待办通知作废，避免接收人收到已过期的待办
+            for kind, need_stage in TODO_STAGE_BY_KIND.items():
+                if need_stage != new_stage:
+                    conn.execute(
+                        """UPDATE notifications SET status = 'cancelled', last_error = 'stage_changed'
+                           WHERE task_id = ? AND kind = ? AND status IN ('pending', 'failed')""",
+                        (task_id, kind),
+                    )
+            # 离开“推进中”后，此前未发出的填写类通知（指派 / 确认进度 / 退回）同样过期
+            if new_stage != "working":
+                fill_ph = ",".join("?" * len(FILL_NOTIFY_KINDS))
+                conn.execute(
+                    f"""UPDATE notifications SET status = 'cancelled', last_error = 'stage_changed'
+                        WHERE task_id = ? AND kind IN ({fill_ph}) AND status IN ('pending', 'failed')""",
+                    (task_id, *FILL_NOTIFY_KINDS),
+                )
         if notify:
             _notify_for_event(conn, task_id, event_id, action, actor["name"], now, note=ev_note,
-                              new_assignee=(new_assignee_name if action in ("assign", "transfer", "amend") else None))
+                              new_assignee=(new_assignee_name if action in ("assign", "transfer", "amend") else None),
+                              assignee_changed=bool(old_assignee_id))
             if action == "amend" and old_reviewer_id and old_reviewer_id != (updates.get("reviewer_id") or task["reviewer_id"]):
                 amended = _fetch_task_row(conn, task_id)
-                last_event = _last_events_map(conn, [task_id]).get(task_id)
-                link = notification_link(conn, amended, old_reviewer_id, "task_amended", last_event)
+                link = notification_fallback_link(conn, amended, old_reviewer_id)
                 enqueue_notification(
                     conn, task_id=task_id, recipient_id=old_reviewer_id, kind="task_amended",
                     content=_msg(amended, "事项主办部门或审核人已调整，您不再担任该事项审核人。", link),
                     link=link,
                     dedup_key=f"evt:{event_id}:task_amended:{old_reviewer_id}:old",
+                    now=now,
+                )
+            if action == "amend" and old_assignee_id and old_assignee_id != (updates.get("assignee_id") or task["assignee_id"]):
+                amended = _fetch_task_row(conn, task_id)
+                link = notification_fallback_link(conn, amended, old_assignee_id)
+                enqueue_notification(
+                    conn, task_id=task_id, recipient_id=old_assignee_id, kind="task_amended",
+                    content=_msg(amended, "该事项经办人已调整，您不再担任经办人。", link),
+                    link=link,
+                    dedup_key=f"evt:{event_id}:task_amended:{old_assignee_id}:old_assignee",
                     now=now,
                 )
 
@@ -1443,7 +1600,13 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
     ids = [t["id"] for t in tasks]
     helpers = _helpers_map(conn, ids)
     last_events = _last_events_map(conn, ids)
-    decorated = [decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today) for t in tasks]
+    mode_events = _last_meaningful_events_map(conn, ids)
+    pending_by_task = {t["id"]: pending_reject_event(mode_events.get(t["id"]), t["stage"]) for t in tasks}
+    decorated = [
+        decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today,
+                      pending_by_task.get(t["id"]))
+        for t in tasks
+    ]
     todo_all, related_all, closed_all = [], [], []
     for d in decorated:
         if d["stage"] in TERMINAL_STAGES:
@@ -1453,9 +1616,7 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
             todo_all.append(d)
         else:
             related_all.append(d)
-    # 退回提醒：最新事件为退回且尚未销号的相关事项
-    reject_ids = [tid for tid in ids
-                  if last_events.get(tid, {}).get("action") == "reject"]
+    # 退回提醒：最近一条推进类事件为退回且尚未销号 / 作废的相关事项
     # 近期截止：本人经办或本人审核、未销号、7 天内到期（含今天）
     upcoming = []
     for d in decorated:
@@ -1470,15 +1631,16 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
     upcoming = upcoming[:6]
     rejects = []
     for d in decorated:
-        if d["id"] in reject_ids and d["stage"] not in TERMINAL_STAGES:
-            le = last_events[d["id"]]
-            rejects.append({
-                "id": d["id"], "title": d["title"], "code": d["code"],
-                "note": le["note"], "actor_name": le["actor_name"],
-                "time_text": le["created_at"][5:16].replace("T", " "),
-                "href": fill_href(d["id"], le) if d["assignee_id"] == user["userid"] else f"/tasks/{d['id']}",
-                "action_label": "去补充" if d["assignee_id"] == user["userid"] else "查看",
-            })
+        le = pending_by_task.get(d["id"])
+        if not le:
+            continue
+        rejects.append({
+            "id": d["id"], "title": d["title"], "code": d["code"],
+            "note": le["note"], "actor_name": le["actor_name"],
+            "time_text": le["created_at"][5:16].replace("T", " "),
+            "href": fill_href(d["id"], le) if d["assignee_id"] == user["userid"] else f"/tasks/{d['id']}",
+            "action_label": "去补充" if d["assignee_id"] == user["userid"] else "查看",
+        })
     rejects.sort(key=lambda r: r["time_text"], reverse=True)
 
     def apply_filters(items: list[dict]) -> list[dict]:

@@ -172,8 +172,11 @@ def test_reminders_use_per_recipient_landing_pages(conn):
 def test_mock_message_log_records_same_landing_urls(conn):
     t = _make_task(conn)
     tid = t["id"]
+    # 每一步动作后及时派发，避免待办通知因阶段推进而过期作废
+    jobs.dispatch_pending(conn, now=dt(2026, 11, 11, 9, 35))
     workflow.apply_action(conn, tid, "liqiang", action="assign", version=1,
                           assignee_id="wangfang", now=dt(2026, 11, 11, 9, 40))
+    jobs.dispatch_pending(conn, now=dt(2026, 11, 11, 9, 41))
     v = workflow.get_task_row_or_404(conn, tid)["version"]
     workflow.apply_action(conn, tid, "wangfang", action="report", version=v,
                           note="已填报", now=dt(2026, 11, 13, 14, 30))

@@ -763,14 +763,16 @@ def _config_transfers(conn, user: dict) -> list[dict]:
     ids = [t["id"] for t in tasks]
     helpers = workflow._helpers_map(conn, ids)
     last_events = workflow._last_events_map(conn, ids)
+    mode_events = workflow._last_meaningful_events_map(conn, ids)
     out = []
     today = today_bj()
     for t in tasks:
-        d = workflow.decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today)
+        pending_reject = workflow.pending_reject_event(mode_events.get(t["id"]), t["stage"])
+        d = workflow.decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today, pending_reject)
         d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
         d["reviewer_inactive"] = not bool(t["reviewer_active"])
         d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["assignee_id"]] if d["assignee_inactive"] else []
-        d["candidate_reviewers"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["reviewer_id"]] if d["reviewer_inactive"] else []
+        d["candidate_reviewers"] = [m for m in workflow.reviewer_candidates(conn, t["owner_dept_id"]) if m["userid"] != t["reviewer_id"]] if d["reviewer_inactive"] else []
         out.append(d)
     return out
 

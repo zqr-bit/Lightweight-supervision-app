@@ -148,7 +148,7 @@
 
         {% if 'reassign_reviewer' in acts %}
         <div class="action-block">
-          <p class="action-lead">改派本事项审核人。目标须为主办部门在职成员。</p>
+          <p class="action-lead">改派本事项审核人。目标须为主办部门在职成员或该部门指定审核人。</p>
           <label class="field">
             <span>新审核人</span>
             <select class="select" id="reassignSelect">
@@ -171,6 +171,15 @@
               {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if d.dept_id == t.owner_dept_id }}>{{ d.name }}</option>{% endfor %}
             </select>
           </label>
+          {% if t.assignee_id %}
+          <label class="field">
+            <span>经办人（更改主办部门时须属于新部门，不变可留空）</span>
+            <select class="select" id="amendAssignee">
+              <option value="">保持不变（{{ t.assignee_name }}）</option>
+              {% for m in t.amend_assignees %}<option value="{{ m.userid }}" data-dept="{{ m.dept_id }}">{{ m.name }} · {{ m.dept_name }}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+          {% endif %}
           <label class="field"><span>更正说明（选填）</span><input class="input" id="amendNote" maxlength="1000"></label>
           <button type="button" class="btn btn-outline btn-block" id="amendBtn">保存更正</button>
         </details>
@@ -267,15 +276,34 @@
   if (reassignBtn) reassignBtn.addEventListener('click', function () {
     run(reassignBtn, { action: 'reassign_reviewer', reviewer_id: document.getElementById('reassignSelect').value }, '已改派审核人', true);
   });
+  var amendOwner = document.getElementById('amendOwner');
+  var amendAssignee = document.getElementById('amendAssignee');
+  function syncAmendAssignees() {
+    if (!amendOwner || !amendAssignee) return;
+    var dept = amendOwner.value;
+    Array.prototype.forEach.call(amendAssignee.options, function (opt) {
+      if (!opt.value) return;
+      var match = opt.getAttribute('data-dept') === dept;
+      opt.hidden = !match;
+      opt.disabled = !match;
+    });
+    if (amendAssignee.options[amendAssignee.selectedIndex] && amendAssignee.options[amendAssignee.selectedIndex].disabled) {
+      amendAssignee.value = '';
+    }
+  }
+  if (amendOwner) amendOwner.addEventListener('change', syncAmendAssignees);
+  syncAmendAssignees();
   var amendBtn = document.getElementById('amendBtn');
   if (amendBtn) amendBtn.addEventListener('click', function () {
-    run(amendBtn, {
+    var payload = {
       action: 'amend',
       title: document.getElementById('amendTitle').value,
       due_on: document.getElementById('amendDue').value,
       owner_dept_id: Number(document.getElementById('amendOwner').value),
       note: document.getElementById('amendNote').value
-    }, '已更正事项信息', true);
+    };
+    if (amendAssignee && amendAssignee.value) payload.assignee_id = amendAssignee.value;
+    run(amendBtn, payload, '已更正事项信息', true);
   });
   var cancelBtn = document.getElementById('cancelBtn');
   if (cancelBtn) cancelBtn.addEventListener('click', function () {

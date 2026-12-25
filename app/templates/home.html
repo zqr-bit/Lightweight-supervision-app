@@ -74,7 +74,7 @@
             {{ it.code }} · {{ it.type_name }} · 主办 {{ it.owner_dept_name }}{% if it.helper_names %}（协办：{{ it.helper_names }}）{% endif %}
             {% if it.assignee_name %} · <span class="todo-assignee">经办人 {{ it.assignee_name }}</span>{% else %} · <span class="todo-assignee">经办人待指定</span>{% endif %}
           </div>
-          {% if it.last_event_action == 'reject' and it.stage != 'closed' and it.latest_reject_note %}
+          {% if it.reject_pending and it.latest_reject_note %}
           <div class="todo-reject">退回原因：{{ it.latest_reject_note }}</div>
           {% endif %}
         </div>
@@ -128,7 +128,7 @@
           </p>
         {% else %}
           <p class="empty-title">还没有已办结的事项</p>
-          <p class="empty-sub">事项经战略经营部复核销号后会显示在这里。</p>
+          <p class="empty-sub">事项经战略经营部复核销号或作废后会显示在这里。</p>
         {% endif %}
       </div>
       {% endif %}
