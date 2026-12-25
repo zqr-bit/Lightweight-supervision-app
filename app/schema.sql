@@ -5,7 +5,7 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS departments (
     dept_id     INTEGER PRIMARY KEY,
-    parent_id   INTEGER,
+    parent_id   INTEGER REFERENCES departments(dept_id),
     name        TEXT NOT NULL,
     sort        INTEGER NOT NULL DEFAULT 0,
     active      INTEGER NOT NULL DEFAULT 1
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS memberships (
 );
 
 -- 角色：admin=战略经营部管理员，exec=高管，reviewer=指定审核人（负责人缺失/多人时由管理员指定）
--- scope_dept_id：0 表示全公司/不限部门；reviewer 必填具体部门
+-- scope_dept_id：0 表示全公司/不限部门；reviewer 必填具体部门；exec 可为 0 或具体主办部门
 CREATE TABLE IF NOT EXISTS roles (
     userid          TEXT NOT NULL REFERENCES users(userid),
     role            TEXT NOT NULL CHECK (role IN ('admin', 'exec', 'reviewer')),
@@ -41,17 +41,19 @@ CREATE TABLE IF NOT EXISTS task_types (
     active          INTEGER NOT NULL DEFAULT 1
 );
 
--- 附件：purpose = minutes（来源纪要）| proof（闭环证明）；task_id 仅证明附件在建单前草稿阶段使用
+-- 附件：purpose = minutes（来源纪要）| proof（闭环证明）
+-- 纪要在建单前可不绑事项；证明附件必须带 task_id
 CREATE TABLE IF NOT EXISTS files (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     storage_key     TEXT NOT NULL UNIQUE,
     name            TEXT NOT NULL,
     uploader_id     TEXT NOT NULL REFERENCES users(userid),
     purpose         TEXT NOT NULL CHECK (purpose IN ('minutes', 'proof')),
-    task_id         INTEGER,
+    task_id         INTEGER REFERENCES tasks(id),
     size            INTEGER NOT NULL DEFAULT 0,
     content_type    TEXT NOT NULL DEFAULT '',
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    CHECK (purpose = 'minutes' OR task_id IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -69,11 +71,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     assignee_id     TEXT REFERENCES users(userid),
     stage           TEXT NOT NULL CHECK (stage IN (
                         'pending_assign', 'working', 'progress_review',
-                        'dept_review', 'final_review', 'closed')),
+                        'dept_review', 'final_review', 'closed', 'cancelled')),
     created_by      TEXT NOT NULL REFERENCES users(userid),
     created_at      TEXT NOT NULL,
     closed_at       TEXT,
-    version         INTEGER NOT NULL DEFAULT 1
+    version         INTEGER NOT NULL DEFAULT 1,
+    CHECK (due_on >= occurred_on),
+    CHECK (
+        (stage = 'closed' AND closed_at IS NOT NULL) OR
+        (stage <> 'closed' AND closed_at IS NULL)
+    ),
+    CHECK (stage IN ('pending_assign', 'cancelled', 'closed') OR assignee_id IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS task_helpers (

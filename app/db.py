@@ -19,10 +19,24 @@ from pathlib import Path
 from . import config
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SCHEMA_VERSION = 1
 
 _TABLES_IN_DROP_ORDER = [
     "notifications", "event_files", "events", "task_helpers", "tasks",
     "files", "task_types", "roles", "memberships", "users", "departments",
+]
+
+_INDEX_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_on)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_dept_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_reviewer ON tasks(reviewer_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status, next_try_at)",
+    "CREATE INDEX IF NOT EXISTS idx_files_task ON files(task_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memberships_dept ON memberships(dept_id)",
 ]
 
 
@@ -58,14 +72,149 @@ def rows_to_dicts(rows) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _table_sql(conn: sqlite3.Connection, name: str) -> str:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return (row["sql"] or "") if row else ""
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone())
+
+
+def _cleanup_legacy_rows(conn: sqlite3.Connection) -> None:
+    """清洗旧库脏数据，便于随后加上外键与 CHECK。"""
+    if _table_exists(conn, "departments"):
+        conn.execute(
+            """UPDATE departments SET parent_id = NULL
+               WHERE parent_id IS NOT NULL
+                 AND parent_id NOT IN (SELECT dept_id FROM departments)"""
+        )
+    if _table_exists(conn, "tasks"):
+        conn.execute("UPDATE tasks SET due_on = occurred_on WHERE due_on < occurred_on")
+        conn.execute(
+            """UPDATE tasks SET closed_at = COALESCE(
+                   (SELECT e.created_at FROM events e
+                    WHERE e.task_id = tasks.id AND e.action = 'approve_final'
+                    ORDER BY e.id DESC LIMIT 1),
+                   created_at)
+               WHERE stage = 'closed' AND (closed_at IS NULL OR closed_at = '')"""
+        )
+        conn.execute("UPDATE tasks SET closed_at = NULL WHERE stage != 'closed' AND closed_at IS NOT NULL")
+        conn.execute(
+            """UPDATE tasks SET stage = 'pending_assign'
+               WHERE assignee_id IS NULL AND stage NOT IN ('pending_assign', 'cancelled', 'closed')"""
+        )
+    if _table_exists(conn, "files"):
+        # 证明附件若缺 task_id，尽量从办理记录回填
+        if _table_exists(conn, "event_files") and _table_exists(conn, "events"):
+            conn.execute(
+                """UPDATE files SET task_id = (
+                       SELECT e.task_id FROM event_files ef
+                       JOIN events e ON e.id = ef.event_id
+                       WHERE ef.file_id = files.id LIMIT 1)
+                   WHERE purpose = 'proof' AND task_id IS NULL"""
+            )
+        conn.execute(
+            """UPDATE files SET task_id = NULL
+               WHERE task_id IS NOT NULL
+                 AND task_id NOT IN (SELECT id FROM tasks)"""
+        )
+        conn.execute("DELETE FROM files WHERE purpose = 'proof' AND task_id IS NULL")
+
+
+def _rebuild_table(conn: sqlite3.Connection, name: str, create_sql: str, columns: list[str]) -> None:
+    tmp = f"{name}__migrating"
+    conn.execute(f"DROP TABLE IF EXISTS {tmp}")
+    rewritten = create_sql.replace(f"CREATE TABLE IF NOT EXISTS {name}", f"CREATE TABLE {tmp}", 1)
+    if rewritten == create_sql:
+        rewritten = create_sql.replace(f"CREATE TABLE {name} (", f"CREATE TABLE {tmp} (", 1)
+    conn.execute(rewritten)
+    col_sql = ", ".join(columns)
+    conn.execute(f"INSERT INTO {tmp} ({col_sql}) SELECT {col_sql} FROM {name}")
+    conn.execute(f"DROP TABLE {name}")
+    conn.execute(f"ALTER TABLE {tmp} RENAME TO {name}")
+
+
+def _schema_needs_rebuild(conn: sqlite3.Connection) -> bool:
+    files_sql = _table_sql(conn, "files")
+    dept_sql = _table_sql(conn, "departments")
+    tasks_sql = _table_sql(conn, "tasks")
+    if not files_sql or not dept_sql or not tasks_sql:
+        return False
+    files_ok = "REFERENCES tasks" in files_sql and "purpose = 'minutes' OR task_id IS NOT NULL" in files_sql
+    dept_ok = "REFERENCES departments" in dept_sql
+    tasks_ok = (
+        "cancelled" in tasks_sql
+        and "due_on >= occurred_on" in tasks_sql
+        and "closed_at IS NOT NULL" in tasks_sql
+    )
+    return not (files_ok and dept_ok and tasks_ok)
+
+
+def migrate_db(conn: sqlite3.Connection | None = None) -> None:
+    """把旧库升级到当前约束；新库在 schema.sql 建表后也会走到这里（幂等）。"""
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version >= SCHEMA_VERSION and not _schema_needs_rebuild(conn):
+            return
+        conn.execute("PRAGMA foreign_keys = OFF")
+        _cleanup_legacy_rows(conn)
+        if _schema_needs_rebuild(conn):
+            schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+            creates = {}
+            for stmt in schema_text.split(";"):
+                lines = [ln for ln in stmt.splitlines() if not ln.strip().startswith("--")]
+                text = "\n".join(lines).strip()
+                if text.upper().startswith("CREATE TABLE"):
+                    parts = text.replace("IF NOT EXISTS", "").split()
+                    table = parts[2]
+                    creates[table] = text
+            if "departments" in creates:
+                _rebuild_table(
+                    conn, "departments", creates["departments"],
+                    ["dept_id", "parent_id", "name", "sort", "active"],
+                )
+            if "tasks" in creates:
+                _rebuild_table(
+                    conn, "tasks", creates["tasks"],
+                    ["id", "code", "title", "description", "type_id", "source", "source_file_id",
+                     "occurred_on", "due_on", "owner_dept_id", "reviewer_id", "assignee_id",
+                     "stage", "created_by", "created_at", "closed_at", "version"],
+                )
+            if "files" in creates:
+                _rebuild_table(
+                    conn, "files", creates["files"],
+                    ["id", "storage_key", "name", "uploader_id", "purpose", "task_id",
+                     "size", "content_type", "created_at"],
+                )
+            for sql in _INDEX_SQL:
+                conn.execute(sql)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"数据库迁移后仍存在外键问题：{fk_issues[:5]}")
+    finally:
+        if own:
+            conn.close()
+
+
 def init_db() -> None:
-    """按 schema.sql 建表（幂等）。"""
+    """按 schema.sql 建表（幂等），并对已有库执行兼容迁移。"""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_conn()
     try:
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA journal_mode = WAL")
+        migrate_db(conn)
     finally:
         conn.close()
 

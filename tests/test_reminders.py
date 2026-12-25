@@ -238,6 +238,24 @@ def test_run_reminders_entrypoint(conn):
     assert len(notes) == 2 and all(n["status"] == "sent" for n in notes)
 
 
+def test_final_review_due_overdue_goes_to_admins(conn):
+    tid = _task(conn, due="2026-11-20")
+    v = workflow.get_task_row_or_404(conn, tid)["version"]
+    v = workflow.apply_action(conn, tid, "wangfang", action="report", version=v, note="推进中", notify=False)["version"]
+    v = workflow.apply_action(conn, tid, "liqiang", action="confirm_progress", version=v, notify=False)["version"]
+    f = workflow.create_file(conn, "wangfang", "验收单.txt", b"proof", "proof", task_id=tid)
+    v = workflow.apply_action(conn, tid, "wangfang", action="submit_close", version=v, note="完成",
+                              file_ids=[f["file_id"]], notify=False)["version"]
+    workflow.apply_action(conn, tid, "liqiang", action="approve_dept", version=v, notify=False)
+    jobs.generate_reminders(conn, now=dt(2026, 11, 17, 10, 0))
+    upcoming = [n for n in _notes(conn, tid) if n["kind"] == "remind_upcoming"]
+    assert upcoming
+    assert "zhangwei" in {n["recipient_id"] for n in upcoming}
+    jobs.generate_reminders(conn, now=dt(2026, 11, 21, 10, 0))
+    overdue = [n for n in _notes(conn, tid) if n["kind"] == "remind_overdue"]
+    assert "zhangwei" in {n["recipient_id"] for n in overdue}
+
+
 def test_cancel_cmd_never_runs_for_closed_and_repeatable(conn):
     # 连续两次 run_reminders：第二次既不再生成也不重发
     _task(conn, due="2026-11-20")

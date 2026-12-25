@@ -15,18 +15,25 @@ def _sample(name: str) -> bytes:
 def test_extract_weekly_sample(conn):
     name = "周度工作例会纪要_2026年第24期.txt"
     cands = minutes.extract_candidates(conn, name, _sample(name))
-    assert len(cands) == 7
+    assert len(cands) == 6
 
     required = {"title", "description", "suggested_type_id", "suggested_type_name", "occurred_on",
                 "suggested_due_on", "owner_dept_id", "owner_dept_name", "helper_dept_ids",
-                "helper_dept_names", "source_excerpt", "source_line", "confidence"}
+                "helper_dept_names", "source_excerpt", "source_line", "confidence",
+                "type_id", "type_name", "due_on", "helper_names", "excerpt", "source",
+                "confidence_label", "page_hint"}
     for c in cands:
         assert required <= set(c)
         assert c["suggested_type_name"] == "周度" and c["suggested_type_id"] == 1
+        assert c["type_name"] == c["suggested_type_name"] and c["type_id"] == c["suggested_type_id"]
+        assert c["due_on"] == c["suggested_due_on"]
+        assert c["helper_names"] == c["helper_dept_names"]
+        assert c["excerpt"] == c["source_excerpt"]
         assert c["occurred_on"] == "2026-12-21"
         assert c["confidence"] in ("high", "medium", "low")
         assert c["source_excerpt"].startswith(f"第 {c['source_line']} 行：")
         assert c["description"]
+        assert c["owner_dept_id"] or c["due_on"]
 
     high = {c["title"]: c for c in cands if c["confidence"] == "high"}
     assert "完成晴川一期光伏项目竣工资料归档" in high
@@ -34,11 +41,11 @@ def test_extract_weekly_sample(conn):
     assert item["owner_dept_id"] == 11 and item["owner_dept_name"] == "工程管理部"
     assert item["helper_dept_ids"] == [15] and item["helper_dept_names"] == ["生产技术部"]
     assert item["suggested_due_on"] == "2026-12-30"
+    assert item["due_on"] == "2026-12-30" and item["helper_names"] == ["生产技术部"]
 
-    # 无明确责任部门/期限的条目被降为低置信度，且不臆造部门与日期
-    low = [c for c in cands if c["confidence"] == "low"]
-    assert len(low) == 1
-    assert low[0]["owner_dept_id"] is None and low[0]["suggested_due_on"] is None
+    # 无责任部门且无截止日期的综述句被过滤，不进入候选
+    assert all(c["owner_dept_id"] or c["due_on"] for c in cands)
+    assert not any("上周" in (c["description"] or "") and not c["owner_dept_id"] for c in cands)
 
 
 def test_extract_monthly_sample(conn):
@@ -52,6 +59,8 @@ def test_extract_monthly_sample(conn):
     assert first["title"] == "完成张北储能项目投资收益测算"
     assert first["owner_dept_name"] == "投资发展部" and first["helper_dept_names"] == ["财务资产部"]
     assert first["suggested_due_on"] == "2026-12-31"
+    assert first["type_name"] == "月度" and first["due_on"] == "2026-12-31"
+    assert first["helper_names"] == ["财务资产部"] and first["excerpt"]
 
 
 def test_extract_errors_and_empty_results(conn):

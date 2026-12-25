@@ -52,6 +52,19 @@
   </div>
 </section>
 
+<section class="kpi-grid kpi-grid-sm" aria-label="经办人提交及时率">
+  <div class="kpi kpi-sm">
+    <span class="kpi-label">经办人按期提交</span>
+    <span class="kpi-value">{{ t.submitted_on_time }}</span>
+    <span class="kpi-hint">已到期事项中，最近一次申请闭环日 ≤ 截止日</span>
+  </div>
+  <div class="kpi kpi-sm">
+    <span class="kpi-label">经办人按期提交率</span>
+    <span class="kpi-value">{{ t.submitted_on_time_rate_text }}</span>
+    <span class="kpi-hint">不替代以复核销号日为准的闭环口径</span>
+  </div>
+</section>
+
 <section class="kpi-grid kpi-grid-sm" aria-label="状态分布">
   <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('on_time') }}">
     <span class="kpi-label">按时关闭</span>
@@ -87,6 +100,8 @@
       <li><strong>按时闭环</strong>：已闭环且销号日 ≤ 截止日；<strong>超期关闭</strong>：销号日晚于截止日。</li>
       <li><strong>闭环率</strong> = 已闭环 ÷ 已到期；<strong>如期闭环率</strong> = 按时闭环 ÷ 已到期；分母为 0 显示“—”。</li>
       <li>部门按<strong>主办部门</strong>归属，协办不重复计数；点击数字查看对应清单。</li>
+      <li>作废事项不计入统计分母。</li>
+      <li><strong>经办人按期提交</strong>按最近一次申请闭环日是否不晚于截止日统计，仅作对照，闭环率与如期闭环率仍以战略经营部复核销号日为准。</li>
     </ul>
   </div>
 </section>
