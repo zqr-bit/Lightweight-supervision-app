@@ -45,7 +45,7 @@ USERS = [
     ("gaoyuan", "高远", "生产技术岗", 1),
     ("hanbing", "韩冰", "部门负责人", 1),
     ("linna", "林娜", "综合管理岗", 1),
-    ("chenming", "陈明", "指定审核人", 1),
+    ("chenming", "陈明", "部门负责人", 1),
     ("zhoutao", "周涛", "投资发展岗", 1),
     ("fengjun", "冯军", "分管高管", 1),
     ("songtao", "宋涛", "分管高管", 1),
@@ -60,17 +60,17 @@ MEMBERSHIPS = [
     ("xulei", 14, 1), ("heping", 14, 0),
     ("malin", 15, 1), ("gaoyuan", 15, 0),
     ("hanbing", 16, 1), ("linna", 16, 0),
-    ("chenming", 17, 0), ("zhoutao", 17, 0),
+    ("chenming", 17, 1), ("zhoutao", 17, 0),
     ("fengjun", 1, 0), ("songtao", 1, 0),
 ]
 
 # userid, role, scope_dept_id（0=全公司）
+# 角色只有两种：战略经营部管理员（建单、复核销号、配置）与分管高管（只读）。
+# 主办部门负责人（memberships.is_leader）与经办人直接来自通讯录成员关系，无需另行配置。
 ROLES = [
     ("zhangwei", "admin", 0),
     ("fengjun", "exec", 0),
     ("songtao", "exec", 0),
-    # 投资发展部未设部门负责人，由管理员指定陈明为该部门审核人
-    ("chenming", "reviewer", 17),
 ]
 
 TASK_TYPES = [

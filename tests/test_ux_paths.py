@@ -48,28 +48,41 @@ def test_admin_create_entry_on_home_ledger_and_nav(client, demo_db):
     assert "退出" in home_staff.text
 
 
-def test_admin_home_lists_pending_assign_with_next_action(client, conn, demo_db):
-    login(client, "zhangwei")
+def test_pending_assign_goes_to_dept_leader_not_admin(client, conn, demo_db):
+    """按开发方案流程：待指定经办人由主办部门负责人（李强）指派，战略经营部只查看不指派。"""
     pending_id = conn.execute(
         "SELECT id FROM tasks WHERE stage = 'pending_assign' ORDER BY id LIMIT 1"
     ).fetchone()["id"]
+    login(client, "zhangwei")
     home = client.get("/")
     assert home.status_code == 200
     assert "待指定经办人" in home.text
-    assert "指定经办人" in home.text
-    assert f"/tasks/{pending_id}#action" in home.text
+    assert "查看待派发清单" in home.text
+    assert "/ledger?stage=pending_assign" in home.text
     assert "待复核销号" in home.text
+    # 管理员待办里没有待指派事项，也不出现“指定经办人”按钮
+    assert f"/tasks/{pending_id}#action" not in home.text
+    assert ">指定经办人</a>" not in home.text
 
     data = workflow.home_data(conn, workflow.user_context(conn, "zhangwei"))
-    pending = [d for d in data["todo"] if d["stage"] == "pending_assign"]
-    assert pending
-    assert all(d["my_action"]["label"] == "指定经办人" for d in pending)
-    assert data["counts"]["pending_assign"] == len(pending)
+    assert not [d for d in data["todo"] if d["stage"] == "pending_assign"]
+    assert data["counts"]["pending_assign"] >= 1
 
     ledger = client.get("/ledger", params={"stage": "pending_assign"})
     assert ledger.status_code == 200
     assert "待指定经办人" in ledger.text
-    assert "指定经办人" in ledger.text
+    logout(client)
+
+    login(client, "liqiang")
+    home_lead = client.get("/")
+    assert home_lead.status_code == 200
+    assert f"/tasks/{pending_id}#action" in home_lead.text
+    assert "指定经办人" in home_lead.text
+    lead_data = workflow.home_data(conn, workflow.user_context(conn, "liqiang"))
+    pending = [d for d in lead_data["todo"] if d["stage"] == "pending_assign"]
+    assert pending and all(d["stage"] == "pending_assign" for d in pending)
+    assert all(d["my_action"]["label"] == "指定经办人" for d in pending)
+    logout(client)
 
 
 def test_admin_empty_and_error_states_mention_pending_assign(client, conn):

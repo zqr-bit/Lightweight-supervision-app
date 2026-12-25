@@ -59,7 +59,7 @@
 <section class="panel" id="confirmPanel" hidden>
   <div class="panel-head">
     <h2 class="panel-title">确认并批量派发</h2>
-    <span class="panel-hint">确认后一次建单派发，并通知各主办部门审核人指定经办人</span>
+    <span class="panel-hint">确认后一次建单派发，并直接通知各主办部门负责人指定经办人</span>
   </div>
   <div class="panel-body">
     <div class="inline-error" id="dispatchError" hidden role="alert"></div>
@@ -235,7 +235,7 @@
       hint.textContent = '派发后直接通知 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
     } else {
       hint.classList.add('is-warn');
-      hint.textContent = '该部门暂无负责人，请先到“配置”中指定审核人后再派发。';
+      hint.textContent = '该部门未设置部门负责人，无法派发。';
     }
   }
 
@@ -272,7 +272,7 @@
       if (it.due_on < it.occurred_on) return { index: i, message: no + '截止日期不能早于事项产生时间' };
       if (!it.owner_dept_id) return { index: i, message: no + '请选择主办部门' };
       if (!reviewerMap[String(it.owner_dept_id)]) {
-        return { index: i, message: no + '主办部门「' + deptName(it.owner_dept_id) + '」暂无有效审核人，请先在“配置”中指定审核人' };
+        return { index: i, message: no + '主办部门「' + deptName(it.owner_dept_id) + '」未设置部门负责人，无法派发' };
       }
     }
     return null;
@@ -402,7 +402,7 @@
     DB.setBusy(dispatchBtn, true, '正在派发…');
     try {
       var res = await DB.api('POST', '/api/v1/tasks/batch', { items: payloadItems() });
-      DB.go('/ledger?stage=pending_assign', '已批量建单派发 ' + res.count + ' 条，已通知主办部门审核人指定经办人');
+      DB.go('/ledger?stage=pending_assign', '已批量建单派发 ' + res.count + ' 条，已通知主办部门负责人指定经办人');
     } catch (e) {
       busy = false;
       DB.setBusy(dispatchBtn, false);

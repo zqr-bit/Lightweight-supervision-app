@@ -42,7 +42,7 @@ def test_batch_dispatch_creates_all_tasks_in_one_minutes(client, conn):
     codes = [it["code"] for it in data["items"]]
     assert codes == sorted(codes) and len(set(codes)) == 3
     assert all(it["stage"] == "pending_assign" for it in data["items"])
-    # 审核人解析：工程管理部/电力营销部为部门负责人，投资发展部为指定审核人
+    # 审核人解析：三个主办部门均落到各自部门负责人（工程管理部李强 / 电力营销部赵敏 / 投资发展部陈明）
     assert [it["reviewer_id"] for it in data["items"]] == ["liqiang", "zhaomin", "chenming"]
 
     rows = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()

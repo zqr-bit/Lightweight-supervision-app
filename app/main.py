@@ -784,30 +784,14 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可访问配置")
     tab = tab if tab in ("types", "roles", "notifications") else "types"
     depts = workflow.dept_options(conn)
-    reviewers = workflow.dept_reviewer_map(conn)
-    dept_overview = []
-    for d in depts:
-        leaders = [m for m in workflow.dept_members(conn, d["dept_id"]) if m["is_leader"]]
-        rv = reviewers.get(d["dept_id"])
-        dept_overview.append({
-            "dept_id": d["dept_id"], "name": d["name"],
-            "leaders": [m["name"] for m in leaders],
-            "designated": workflow.resolve_reviewer(conn, d["dept_id"]) if len(leaders) != 1 else None,
-            "effective": rv, "effective_source": ("负责人" if rv and rv["source"] == "leader" else ("指定审核人" if rv else "")) if rv else "",
-            "ok": bool(rv),
-        })
     ctx = base_ctx(request, user, active="config", banner_title="配置",
-                   banner_summary="事项类型与提醒规则、角色权限、审核人指定、转交清单与消息通知")
+                   banner_summary="事项类型与提醒规则、人员权限、转交清单与消息通知")
     ctx.update({
         "tab": tab,
         "types": workflow.list_task_types(conn),
         "users": _config_users(conn),
         "depts": depts,
-        "dept_overview": dept_overview,
         "transfers": _config_transfers(conn, user),
-        "syncable_reviewer_count": conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE stage NOT IN ('closed', 'cancelled')"
-        ).fetchone()["c"],
         "notifications": _config_notifications(conn),
         "dev_mode": config.DEV_MODE,
     })

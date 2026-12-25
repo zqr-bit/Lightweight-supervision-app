@@ -444,7 +444,7 @@ def _actor_role_ok(user: dict, task: dict, action: str) -> bool:
     is_rev = task["reviewer_id"] == uid
     is_admin = user["is_admin"]
     if action == "assign":
-        return is_rev or is_admin
+        return is_rev
     if action in ("report", "submit_close"):
         return task["assignee_id"] == uid
     if action in ("confirm_progress", "approve_dept"):
@@ -463,7 +463,7 @@ def _actor_role_ok(user: dict, task: dict, action: str) -> bool:
 
 
 ROLE_FORBIDDEN_MSG = {
-    "assign": "仅主办部门负责人或战略经营部管理员可指定经办人",
+    "assign": "仅主办部门负责人可指定经办人",
     "report": "仅经办人可填报进度",
     "submit_close": "仅经办人可申请闭环",
     "confirm_progress": "仅主办部门负责人可确认进度",
@@ -490,8 +490,6 @@ def allowed_actions(conn, user: dict, task: dict) -> list[str]:
             out += ["confirm_progress", "reject"]
         elif stage == "dept_review":
             out += ["approve_dept", "reject"]
-    if user["is_admin"] and stage == "pending_assign" and "assign" not in out:
-        out.append("assign")
     if task["assignee_id"] == user["userid"] and stage == "working":
         out += ["report", "submit_close"]
     if user["is_admin"]:
@@ -1138,7 +1136,7 @@ def _prepare_new_task(conn, data: dict) -> dict:
     if not reviewer:
         raise AppError(
             422, "REVIEWER_UNRESOLVED",
-            f"主办部门「{owner['name']}」负责人缺失或不唯一，请先在“配置”中指定审核人后再派发",
+            f"主办部门「{owner['name']}」未设置唯一的部门负责人，无法派发",
         )
 
     return {
@@ -1320,10 +1318,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 raise AppError(422, "VALIDATION_ERROR", "经办人须为主办部门在职成员")
             new_stage = "working"
             updates["assignee_id"] = assignee_id
-            if actor["is_admin"] and task["reviewer_id"] != actor_id:
-                ev_note = f"管理员代为指定 {target['name']} 为经办人"
-            else:
-                ev_note = f"指派 {target['name']} 为经办人"
+            ev_note = f"指派 {target['name']} 为经办人"
             new_assignee_name = target["name"]
         elif action == "report":
             ev_note = _clean_text(note, "进度说明", max_len=2000)

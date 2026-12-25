@@ -119,7 +119,7 @@ def active_tasks(conn) -> int:
 
 EXPECTED_ALLOWED = {
     "pending_assign": {
-        "zhangwei": ["assign", "reassign_reviewer", "amend", "cancel"],
+        "zhangwei": ["reassign_reviewer", "amend", "cancel"],
         "liqiang": ["assign"],
         "wangfang": [], "chenming": [], "sunhao": [], "fengjun": [],
     },
@@ -692,7 +692,7 @@ def test_amend_fields_and_validation(conn):
 
 def test_amend_owner_dept_resolves_or_requires_reviewer(conn):
     tid = build_task(conn, "pending_assign", helper_dept_ids=[12])
-    # 改到投资发展部：自动解析为指定审核人陈明；原审核人李强不再可见 → 落地首页
+    # 改到投资发展部：自动解析为部门负责人陈明；原负责人李强不再可见 → 落地首页
     r = step(conn, tid, "zhangwei", "amend", dt(2026, 11, 10, 10, 0), notify=True,
              payload={"owner_dept_id": 17})
     assert r["version"] == 2
@@ -707,13 +707,13 @@ def test_amend_owner_dept_resolves_or_requires_reviewer(conn):
     }
     assert "不再担任该事项审核人" in [n for n in amended if n["recipient_id"] == "liqiang"][0]["content"]
 
-    # 新主办部门无法解析审核人且未指定 → REVIEWER_UNRESOLVED
+    # 新主办部门没有部门负责人时无法解析 → REVIEWER_UNRESOLVED
     tid2 = build_task(conn, "pending_assign")
-    conn.execute("DELETE FROM roles WHERE userid = 'chenming' AND role = 'reviewer'")
+    conn.execute("UPDATE memberships SET is_leader = 0 WHERE userid = 'chenming' AND dept_id = 17")
     with pytest.raises(workflow.AppError) as ei:
         step(conn, tid2, "zhangwei", "amend", dt(2026, 11, 10, 10, 0), payload={"owner_dept_id": 17})
     assert err(ei) == (422, "REVIEWER_UNRESOLVED")
-    # 同时指定该部门在职成员为审核人则可完成
+    # 同时指定该部门在职成员为负责人/审核人则可完成
     r = step(conn, tid2, "zhangwei", "amend", dt(2026, 11, 10, 10, 5), notify=False,
              payload={"owner_dept_id": 17, "reviewer_id": "zhoutao"})
     assert r["version"] == 2

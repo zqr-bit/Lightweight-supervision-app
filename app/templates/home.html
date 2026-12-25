@@ -97,7 +97,7 @@
           <p class="empty-title">当前筛选条件下没有事项</p>
           <p class="empty-sub">可放宽筛选条件，或<a class="text-link" href="/?tab={{ tab }}">清除筛选</a>。
             {% if user.is_admin %}
-              {% if pending_assign_count %}仍有 {{ pending_assign_count }} 项待指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有待指定经办人的事项。{% endif %}
+              {% if pending_assign_count %}仍有 {{ pending_assign_count }} 项已派发、待主办部门负责人指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有等待指定经办人的事项。{% endif %}
             {% endif %}
           </p>
         {% elif tab == 'todo' %}
@@ -105,10 +105,10 @@
           {% if user.is_admin %}
           <p class="empty-sub">
             {% if pending_assign_count %}
-            当前没有待复核事项，还有 {{ pending_assign_count }} 项待指定经办人。
-            请<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>并指定经办人。
+            当前没有待复核事项，另有 {{ pending_assign_count }} 项已派发给主办部门负责人、待其指定经办人。
+            可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。
             {% else %}
-            当前没有待复核事项，也没有待指定经办人的事项。
+            当前没有待复核事项，也没有等待指定经办人的事项。
             {% endif %}
             可<a class="text-link" href="/tasks/new">新建督办</a>。
           </p>
@@ -121,7 +121,7 @@
           <p class="empty-title">没有正由他人办理的经手事项</p>
           <p class="empty-sub">
             {% if user.is_admin %}
-              {% if pending_assign_count %}还有 {{ pending_assign_count }} 项待指定经办人，请在“待我处理”中办理，或<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有待指定经办人的事项。{% endif %}
+              {% if pending_assign_count %}还有 {{ pending_assign_count }} 项已派发给主办部门负责人、待其指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有等待指定经办人的事项。{% endif %}
               可<a class="text-link" href="/tasks/new">新建督办</a>。
             {% elif user.is_exec %}高管账号不参与具体办理，可前往<a class="text-link" href="/stats">统计分析</a>查看整体情况。
             {% else %}与你相关的事项都在“待我处理”或“已办结”中。{% endif %}

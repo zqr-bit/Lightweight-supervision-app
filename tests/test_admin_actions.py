@@ -1,4 +1,4 @@
-"""管理员改派审核人、代派、更正、作废，以及高管分管范围。"""
+"""管理员改派审核人、更正、作废、权限边界（不可代派），以及高管分管范围。"""
 
 from __future__ import annotations
 
@@ -18,15 +18,24 @@ def _pending(conn, **over):
     return workflow.create_task(conn, "zhangwei", data, now=dt(2026, 11, 10), notify=False)
 
 
-def test_admin_proxy_assign_records_event(conn):
+def test_only_reviewer_can_assign(conn):
+    """战略经营部管理员不指定经办人：待指定阶段只能由主办部门负责人（审核人）指派。"""
     t = _pending(conn)
-    r = workflow.apply_action(conn, t["id"], "zhangwei", action="assign", version=1,
+    admin = workflow.user_context(conn, "zhangwei")
+    detail = workflow.get_task_detail(conn, admin, t["id"])
+    assert "assign" not in detail["allowed_actions"]
+    assert detail["assignees"] == []
+    with pytest.raises(workflow.AppError) as ei:
+        workflow.apply_action(conn, t["id"], "zhangwei", action="assign", version=1,
+                              assignee_id="wangfang", now=dt(2026, 11, 11), notify=False)
+    assert err(ei) == (403, "FORBIDDEN")
+    assert workflow.get_task_row_or_404(conn, t["id"])["stage"] == "pending_assign"
+
+    r = workflow.apply_action(conn, t["id"], "liqiang", action="assign", version=1,
                               assignee_id="wangfang", now=dt(2026, 11, 11), notify=False)
     assert r["stage"] == "working"
     ev = [e for e in workflow.list_events(conn, t["id"]) if e["action"] == "assign"][0]
-    assert "管理员代为指定" in ev["note"] and "王芳" in ev["note"]
-    detail = workflow.get_task_detail(conn, workflow.user_context(conn, "zhangwei"), t["id"])
-    assert "assign" not in detail["allowed_actions"]
+    assert ev["note"] == "指派 王芳 为经办人"
 
 
 def test_reassign_reviewer_when_inactive(conn):
@@ -197,8 +206,9 @@ def test_admin_actions_api_and_pages(client, conn):
     login(client, "zhangwei")
     r = client.get(f"/tasks/{t['id']}")
     assert r.status_code == 200
-    # 详情页只保留日常办理动作（指定经办人 / 更正 / 作废），不出现“改派审核人”这类人员配置入口
-    assert "指定经办人" in r.text and "更正事项信息" in r.text and "作废事项" in r.text
+    # 详情页只保留日常办理动作：管理员不能指定经办人，也不出现“改派审核人”这类人员配置入口
+    assert "等待其指定经办人" in r.text and "更正事项信息" in r.text and "作废事项" in r.text
+    assert 'id="assignBtn"' not in r.text
     assert "改派审核人" not in r.text and 'id="reassignSelect"' not in r.text
     r = client.post(f"/api/v1/tasks/{t['id']}/actions", json={
         "action": "reassign_reviewer", "version": 1, "reviewer_id": "chenjie",
@@ -213,4 +223,7 @@ def test_admin_actions_api_and_pages(client, conn):
     assert r.status_code == 200 and "updated_count" in r.json()
     r = client.get("/admin/config", params={"tab": "roles"})
     assert r.status_code == 200
-    assert "同步为当前解析结果" in r.text
+    assert "成员与角色权限" in r.text
+    # 人员权限只保留管理员 / 分管高管两种配置，不再出现“指定审核人”配置与审核人总览
+    assert "指定审核人" not in r.text and "部门审核人总览" not in r.text
+    assert 'name="role_reviewer"' not in r.text

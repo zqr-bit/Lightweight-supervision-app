@@ -16,7 +16,7 @@
           <div><dt>主办部门</dt><dd>{{ t.owner_dept_name }}</dd></div>
           <div><dt>协办部门</dt><dd>{{ t.helper_names or '—' }}</dd></div>
           <div><dt>经办人</dt><dd>{{ t.assignee_name or '待指定' }}{% if t.assignee_id and not t.assignee_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
-          <div><dt>审核人</dt><dd>{{ t.reviewer_name }}{% if not t.reviewer_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
+          <div><dt>部门负责人</dt><dd>{{ t.reviewer_name }}{% if not t.reviewer_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
           <div><dt>事项产生时间</dt><dd>{{ t.occurred_on }}</dd></div>
           <div><dt>截止日期</dt><dd>{{ t.due_on }} <span class="due-state {{ t.deadline_class }}">{{ t.deadline_text }}</span></dd></div>
           <div class="meta-wide"><dt>来源 / 依据</dt><dd>{{ t.source }}</dd></div>
@@ -82,6 +82,10 @@
         {% endif %}
         <div class="inline-error" id="actionError" hidden role="alert"></div>
         {% set acts = t.allowed_actions %}
+
+        {% if t.stage == 'pending_assign' and 'assign' not in acts and acts %}
+        <p class="action-lead muted">已派发给主办部门负责人 {{ t.reviewer_name }}，等待其指定经办人。</p>
+        {% endif %}
 
         {% if 'assign' in acts %}
         <div class="action-block">
@@ -186,7 +190,7 @@
         <p class="action-lead muted">
           {% if t.stage == 'closed' %}事项已复核通过并销号，无需进一步操作。
           {% elif t.stage == 'cancelled' %}事项已作废，无需进一步操作。
-          {% elif t.stage == 'pending_assign' %}等待主办部门负责人指定经办人。
+          {% elif t.stage == 'pending_assign' %}等待主办部门负责人 {{ t.reviewer_name }} 指定经办人。
           {% elif t.stage in ('progress_review', 'dept_review') %}等待审核人处理。
           {% elif t.stage == 'final_review' %}等待战略经营部复核销号。
           {% elif user.is_exec %}当前身份为只读查看，不参与具体办理。
