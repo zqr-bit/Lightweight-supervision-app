@@ -1,0 +1,130 @@
+-- 金开新能 · 经营督办 数据结构（SQLite）
+-- 字段口径见《经营督办轻量级应用开发方案》第 3 节；额外列用于页面展示与消息内容，均不改变核心字段语义。
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS departments (
+    dept_id     INTEGER PRIMARY KEY,
+    parent_id   INTEGER,
+    name        TEXT NOT NULL,
+    sort        INTEGER NOT NULL DEFAULT 0,
+    active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    userid      TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    position    TEXT NOT NULL DEFAULT '',
+    active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS memberships (
+    userid      TEXT NOT NULL REFERENCES users(userid),
+    dept_id     INTEGER NOT NULL REFERENCES departments(dept_id),
+    is_leader   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (userid, dept_id)
+);
+
+-- 角色：admin=战略经营部管理员，exec=高管，reviewer=指定审核人（负责人缺失/多人时由管理员指定）
+-- scope_dept_id：0 表示全公司/不限部门；reviewer 必填具体部门
+CREATE TABLE IF NOT EXISTS roles (
+    userid          TEXT NOT NULL REFERENCES users(userid),
+    role            TEXT NOT NULL CHECK (role IN ('admin', 'exec', 'reviewer')),
+    scope_dept_id   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (userid, role, scope_dept_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_types (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE,
+    reminder_json   TEXT NOT NULL DEFAULT '{}',
+    active          INTEGER NOT NULL DEFAULT 1
+);
+
+-- 附件：purpose = minutes（来源纪要）| proof（闭环证明）；task_id 仅证明附件在建单前草稿阶段使用
+CREATE TABLE IF NOT EXISTS files (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    storage_key     TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL,
+    uploader_id     TEXT NOT NULL REFERENCES users(userid),
+    purpose         TEXT NOT NULL CHECK (purpose IN ('minutes', 'proof')),
+    task_id         INTEGER,
+    size            INTEGER NOT NULL DEFAULT 0,
+    content_type    TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    code            TEXT NOT NULL UNIQUE,
+    title           TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    type_id         INTEGER NOT NULL REFERENCES task_types(id),
+    source          TEXT NOT NULL DEFAULT '',
+    source_file_id  INTEGER REFERENCES files(id),
+    occurred_on     TEXT NOT NULL,
+    due_on          TEXT NOT NULL,
+    owner_dept_id   INTEGER NOT NULL REFERENCES departments(dept_id),
+    reviewer_id     TEXT NOT NULL REFERENCES users(userid),
+    assignee_id     TEXT REFERENCES users(userid),
+    stage           TEXT NOT NULL CHECK (stage IN (
+                        'pending_assign', 'working', 'progress_review',
+                        'dept_review', 'final_review', 'closed')),
+    created_by      TEXT NOT NULL REFERENCES users(userid),
+    created_at      TEXT NOT NULL,
+    closed_at       TEXT,
+    version         INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS task_helpers (
+    task_id         INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    dept_id         INTEGER NOT NULL REFERENCES departments(dept_id),
+    PRIMARY KEY (task_id, dept_id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    action          TEXT NOT NULL,
+    actor_id        TEXT NOT NULL REFERENCES users(userid),
+    note            TEXT NOT NULL DEFAULT '',
+    from_stage      TEXT,
+    to_stage        TEXT,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_files (
+    event_id        INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    file_id         INTEGER NOT NULL REFERENCES files(id),
+    PRIMARY KEY (event_id, file_id)
+);
+
+-- 待发消息（事务性发件箱）：status = pending | sent | failed | cancelled
+-- last_error 为 "mock" 表示本地模拟发送，日志见 data/message_log.jsonl
+CREATE TABLE IF NOT EXISTS notifications (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    recipient_id    TEXT NOT NULL REFERENCES users(userid),
+    kind            TEXT NOT NULL,
+    content         TEXT NOT NULL DEFAULT '',
+    link            TEXT NOT NULL DEFAULT '',
+    dedup_key       TEXT NOT NULL UNIQUE,
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'sent', 'failed', 'cancelled')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_try_at     TEXT,
+    sent_at         TEXT,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_on);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_dept_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_reviewer ON tasks(reviewer_id);
+CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status, next_try_at);
+CREATE INDEX IF NOT EXISTS idx_files_task ON files(task_id);
+CREATE INDEX IF NOT EXISTS idx_memberships_dept ON memberships(dept_id);

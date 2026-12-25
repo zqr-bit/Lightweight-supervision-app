@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <title>{% block title %}经营督办{% endblock %} · 金开新能</title>
+  <link rel="icon" href="/static/img/logo.png">
+  <link rel="stylesheet" href="/static/css/app.css">
+  {% block head %}{% endblock %}
+</head>
+<body class="{% block body_class %}{% endblock %}">
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/" aria-label="经营督办首页">
+      <img class="brand-logo" src="/static/img/logo.png" alt="金开新能">
+      <span class="brand-sep" aria-hidden="true"></span>
+      <span class="brand-name">经营督办</span>
+    </a>
+    {% if user %}
+    <nav class="nav" aria-label="主导航">
+      <a class="nav-link{{ ' active' if active_nav == 'home' }}" href="/">我的待办</a>
+      {% if show_ledger %}<a class="nav-link{{ ' active' if active_nav == 'ledger' }}" href="/ledger">督办台账</a>{% endif %}
+      {% if show_stats %}<a class="nav-link{{ ' active' if active_nav == 'stats' }}" href="/stats">统计分析</a>{% endif %}
+      {% if user.is_admin %}<a class="nav-link{{ ' active' if active_nav == 'config' }}" href="/admin/config">配置</a>{% endif %}
+    </nav>
+    <div class="user-chip">
+      <span class="user-dept">{{ user.dept_name }} / {{ user.position }}</span>
+      {% if dev_mode %}<a class="switch-link" href="/login?next={{ current_path|urlencode }}" title="本地开发环境可切换模拟身份">切换身份</a>{% endif %}
+    </div>
+    {% else %}
+    <div class="user-chip"><span class="user-dept">金开新能 · 经营督办</span></div>
+    {% endif %}
+  </div>
+</header>
+
+{% if banner_title %}
+<section class="banner{% if is_home %} banner-home{% endif %}">
+  <div class="banner-inner">
+    <div class="banner-text">
+      <h1>{{ banner_title }}</h1>
+      {% if banner_summary %}<p>{{ banner_summary }}</p>{% endif %}
+    </div>
+  </div>
+  {% if is_home %}<div class="banner-art" role="img" aria-label="风光电基地"></div>{% endif %}
+</section>
+{% endif %}
+
+<main class="page">
+  <div class="container{% block container_class %}{% endblock %}">
+    {% if notice %}
+    <div class="notice" id="flashNotice" role="status">
+      <span>{{ notice }}</span>
+      <button type="button" class="notice-close" aria-label="关闭提示" onclick="this.parentElement.remove()">×</button>
+    </div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </div>
+</main>
+
+<script src="/static/js/app.js"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

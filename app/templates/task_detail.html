@@ -1,0 +1,215 @@
+{% extends "base.html" %}
+{% block title %}{{ task.title }}{% endblock %}
+{% block content %}
+{% set t = task %}
+<div class="detail-grid">
+  <div class="detail-main">
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">事项信息</h2>
+        <span class="stage-tag stage-{{ t.stage }}">{{ t.stage_label }}</span>
+      </div>
+      <div class="panel-body">
+        <dl class="meta-grid">
+          <div><dt>编号</dt><dd>{{ t.code }}</dd></div>
+          <div><dt>类型</dt><dd>{{ t.type_name }}</dd></div>
+          <div><dt>主办部门</dt><dd>{{ t.owner_dept_name }}</dd></div>
+          <div><dt>协办部门</dt><dd>{{ t.helper_names or '—' }}</dd></div>
+          <div><dt>经办人</dt><dd>{{ t.assignee_name or '待指定' }}{% if t.assignee_id and not t.assignee_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
+          <div><dt>审核人</dt><dd>{{ t.reviewer_name }}{% if not t.reviewer_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
+          <div><dt>事项产生时间</dt><dd>{{ t.occurred_on }}</dd></div>
+          <div><dt>截止日期</dt><dd>{{ t.due_on }} <span class="due-state {{ t.deadline_class }}">{{ t.deadline_text }}</span></dd></div>
+          <div class="meta-wide"><dt>来源 / 依据</dt><dd>{{ t.source }}</dd></div>
+          <div><dt>建单日期</dt><dd>{{ t.created_date }}</dd></div>
+          {% if t.closed_at %}<div><dt>销号时间</dt><dd>{{ t.closed_at[:16]|replace('T', ' ') }}</dd></div>{% endif %}
+        </dl>
+
+        {% if t.description %}
+        <div class="desc-block">
+          <h3 class="desc-title">事项描述</h3>
+          <p class="desc-text">{{ t.description }}</p>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">办理记录</h2>
+        <span class="panel-hint">共 {{ events|length }} 条</span>
+      </div>
+      <div class="panel-body">
+        {% if events %}
+        <ol class="timeline">
+          {% for e in events %}
+          <li class="tl-item tl-{{ e.action }}">
+            <span class="tl-date">{{ e.date_text }}</span>
+            <div class="tl-body">
+              <div class="tl-head">
+                <span class="tl-action">{{ e.action_label }}</span>
+                <span class="tl-meta">{{ e.actor_name }}{% if e.actor_position %} · {{ e.actor_position }}{% endif %}</span>
+              </div>
+              {% if e.note %}<p class="tl-note">{{ e.note }}</p>{% endif %}
+              {% if e.files %}
+              <div class="tl-files">
+                {% for f in e.files %}<a class="file-chip" href="/api/v1/files/{{ f.file_id }}" target="_blank" rel="noopener">{{ f.name }}</a>{% endfor %}
+              </div>
+              {% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ol>
+        {% else %}
+        <p class="side-empty">暂无办理记录。</p>
+        {% endif %}
+      </div>
+    </section>
+  </div>
+
+  <aside class="detail-side">
+    <section class="panel action-panel" id="action">
+      <div class="panel-head">
+        <h2 class="panel-title">办理操作</h2>
+        <span class="panel-hint">{{ t.stage_label }}</span>
+      </div>
+      <div class="panel-body">
+        {% if t.latest_reject %}
+        <div class="inline-warn">
+          <strong>已退回：</strong>{{ t.latest_reject.note }}
+          <span class="warn-meta">{{ t.latest_reject.actor_name }} · {{ t.latest_reject.time_text }}</span>
+        </div>
+        {% endif %}
+        <div class="inline-error" id="actionError" hidden role="alert"></div>
+        {% set acts = t.allowed_actions %}
+
+        {% if 'assign' in acts %}
+        <div class="action-block">
+          <p class="action-lead">请为主办部门「{{ t.owner_dept_name }}」指定经办人，指定后事项进入推进中。</p>
+          <label class="field">
+            <span>经办人</span>
+            <select class="select" id="assignSelect">
+              <option value="">请选择经办人</option>
+              {% for m in t.assignees %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+          <button type="button" class="btn btn-primary btn-block" id="assignBtn">指定经办人</button>
+        </div>
+        {% endif %}
+
+        {% if 'report' in acts or 'submit_close' in acts %}
+        <div class="action-block">
+          <p class="action-lead">{% if t.latest_reject %}事项已退回，请按退回原因补充材料后重新提交。{% else %}日常填报只需进度说明；完成后申请闭环并上传证明附件。{% endif %}</p>
+          <div class="action-buttons">
+            <a class="btn btn-primary btn-block" href="/tasks/{{ t.id }}/fill?mode=progress">填报进度</a>
+            <a class="btn btn-outline btn-block" href="/tasks/{{ t.id }}/fill?mode=close">申请闭环</a>
+          </div>
+        </div>
+        {% endif %}
+
+        {% for a in ['confirm_progress', 'approve_dept', 'approve_final'] %}
+        {% if a in acts %}
+        <div class="action-block">
+          <p class="action-lead">当前环节待你审核，请核对说明与证明附件后处理。</p>
+          <a class="btn btn-primary btn-block" href="/tasks/{{ t.id }}/review">{{ t.my_action.label }}</a>
+        </div>
+        {% endif %}
+        {% endfor %}
+
+        {% if 'reject' in acts %}
+        <details class="reject-box" id="rejectBox">
+          <summary>退回给经办人补充</summary>
+          <label class="field">
+            <span>退回原因（必填）</span>
+            <textarea class="textarea" id="rejectNote" rows="3" maxlength="1000" placeholder="请写明需要补充或修改的内容"></textarea>
+          </label>
+          <button type="button" class="btn btn-danger-outline btn-block" id="rejectBtn">确认退回</button>
+        </details>
+        {% endif %}
+
+        {% if 'transfer' in acts %}
+        <div class="action-block">
+          <div class="inline-warn">原经办人{{ t.assignee_name or '（已停用）' }}已停用，请转交给主办部门其他在职成员。</div>
+          <label class="field">
+            <span>接收经办人</span>
+            <select class="select" id="transferSelect">
+              <option value="">请选择接收人</option>
+              {% for m in t.assignees %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+          <button type="button" class="btn btn-primary btn-block" id="transferBtn">转交</button>
+        </div>
+        {% endif %}
+
+        {% if not acts %}
+        <p class="action-lead muted">
+          {% if t.stage == 'closed' %}事项已复核通过并销号，无需进一步操作。
+          {% elif t.stage == 'pending_assign' %}等待主办部门负责人指定经办人。
+          {% elif t.stage in ('progress_review', 'dept_review') %}等待审核人处理。
+          {% elif t.stage == 'final_review' %}等待战略经营部复核销号。
+          {% elif user.is_exec %}当前身份为只读查看，不参与具体办理。
+          {% elif t.assignee_name %}等待经办人 {{ t.assignee_name }} 办理。
+          {% else %}当前无需你操作。{% endif %}
+        </p>
+        {% endif %}
+      </div>
+    </section>
+
+    {% if t.source_file %}
+    <section class="panel">
+      <div class="panel-head"><h2 class="panel-title">来源纪要</h2></div>
+      <div class="panel-body">
+        <a class="file-chip" href="/api/v1/files/{{ t.source_file.file_id }}" target="_blank" rel="noopener">{{ t.source_file.name }}</a>
+      </div>
+    </section>
+    {% endif %}
+
+    <div class="side-links">
+      <a class="text-link" href="/">← 返回我的待办</a>
+      {% if show_ledger %}<a class="text-link" href="/ledger">督办台账</a>{% endif %}
+    </div>
+  </aside>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var taskId = {{ task.id }};
+  var version = {{ task.version }};
+  var errEl = document.getElementById('actionError');
+
+  async function run(btn, payload, okMsg, needConfirm) {
+    DB.clearError(errEl);
+    if (payload.action === 'assign' && !payload.assignee_id) { DB.showError(errEl, '请选择经办人'); return; }
+    if (payload.action === 'transfer' && !payload.assignee_id) { DB.showError(errEl, '请选择接收的经办人'); return; }
+    if (payload.action === 'reject') {
+      if (!(payload.note || '').trim()) { DB.showError(errEl, '退回原因必填，请写明需要补充或修改的内容'); return; }
+      needConfirm = true;
+    }
+    if (needConfirm && !window.confirm(payload.action === 'reject' ? '确认退回给经办人补充材料？' : '确认执行该操作？')) return;
+    DB.setBusy(btn, true);
+    try {
+      await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', Object.assign({ version: version }, payload));
+      DB.go('/tasks/' + taskId, okMsg);
+    } catch (e) {
+      DB.setBusy(btn, false);
+      var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
+      DB.showError(errEl, (e.message || '操作失败') + extra);
+    }
+  }
+
+  var assignBtn = document.getElementById('assignBtn');
+  if (assignBtn) assignBtn.addEventListener('click', function () {
+    run(assignBtn, { action: 'assign', assignee_id: document.getElementById('assignSelect').value }, '已指定经办人');
+  });
+  var rejectBtn = document.getElementById('rejectBtn');
+  if (rejectBtn) rejectBtn.addEventListener('click', function () {
+    run(rejectBtn, { action: 'reject', note: document.getElementById('rejectNote').value }, '已退回经办人补充材料');
+  });
+  var transferBtn = document.getElementById('transferBtn');
+  if (transferBtn) transferBtn.addEventListener('click', function () {
+    run(transferBtn, { action: 'transfer', assignee_id: document.getElementById('transferSelect').value }, '已转交经办人');
+  });
+})();
+</script>
+{% endblock %}

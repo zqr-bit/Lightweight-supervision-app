@@ -1,0 +1,421 @@
+{% extends "base.html" %}
+{% block title %}配置{% endblock %}
+{% block container_class %} container-wide{% endblock %}
+
+{% macro reminder_fields(t) %}
+{% set r = t.reminder_json if t else {'period': 'weekly', 'weekday': 1, 'day': 1, 'every_days': 7, 'time': '09:00', 'lead_days': 3, 'overdue_every_days': 1} %}
+<div class="form-grid">
+  <label class="field">
+    <span>类型名称 *</span>
+    <input class="input" type="text" name="name" maxlength="30" value="{{ t.name if t else '' }}" required>
+  </label>
+  <div class="field">
+    <span>状态</span>
+    <label class="chip chip-single"><input type="checkbox" name="active"{{ ' checked' if (not t or t.active) }}><span>启用该类型</span></label>
+  </div>
+  <label class="field">
+    <span>提醒周期 *</span>
+    <select class="select" name="period">
+      <option value="weekly"{{ ' selected' if r.period == 'weekly' }}>每周</option>
+      <option value="monthly"{{ ' selected' if r.period == 'monthly' }}>每月</option>
+      <option value="interval"{{ ' selected' if r.period == 'interval' }}>自定义间隔</option>
+    </select>
+  </label>
+  <label class="field period-field" data-period="weekly">
+    <span>星期几（周一为 1）</span>
+    <select class="select" name="weekday">
+      {% for i in range(1, 8) %}<option value="{{ i }}"{{ ' selected' if r.weekday == i }}>周{{ ['一', '二', '三', '四', '五', '六', '日'][i - 1] }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="field period-field" data-period="monthly">
+    <span>每月几日（1-28）</span>
+    <input class="input" type="number" name="day" min="1" max="28" value="{{ r.day if r.day else 1 }}">
+  </label>
+  <label class="field period-field" data-period="interval">
+    <span>间隔天数（1-365）</span>
+    <input class="input" type="number" name="every_days" min="1" max="365" value="{{ r.every_days if r.every_days else 7 }}">
+  </label>
+  <label class="field">
+    <span>提醒时间</span>
+    <input class="input" type="time" name="time" value="{{ r.time or '09:00' }}">
+  </label>
+  <label class="field">
+    <span>提前预警天数（0-60）</span>
+    <input class="input" type="number" name="lead_days" min="0" max="60" value="{{ r.lead_days if r.lead_days is not none else 3 }}">
+  </label>
+  <label class="field">
+    <span>逾期提醒间隔（1-90 天）</span>
+    <input class="input" type="number" name="overdue_every_days" min="1" max="90" value="{{ r.overdue_every_days if r.overdue_every_days else 1 }}">
+  </label>
+</div>
+<div class="inline-error" hidden role="alert"></div>
+{% endmacro %}
+
+{% block content %}
+<div class="tabs tabs-page" role="tablist">
+  <a class="tab{{ ' active' if tab == 'types' }}" href="/admin/config?tab=types">事项类型与提醒</a>
+  <a class="tab{{ ' active' if tab == 'roles' }}" href="/admin/config?tab=roles">角色权限{% if transfers %}<span class="count">{{ transfers|length }}</span>{% endif %}</a>
+  <a class="tab{{ ' active' if tab == 'notifications' }}" href="/admin/config?tab=notifications">消息通知</a>
+</div>
+
+{% if tab == 'types' %}
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">事项类型与提醒规则</h2>
+    <span class="panel-hint">共 {{ types|length }} 个类型 · 点击展开编辑</span>
+  </div>
+  <div class="panel-body">
+    <div class="config-list">
+      {% for t in types %}
+      <details class="config-card">
+        <summary class="config-card-summary">
+          <span class="config-card-main">
+            <strong class="config-card-title">{{ t.name }}</strong>
+            <span class="config-card-sub">{{ t.reminder_text }}</span>
+          </span>
+          <span class="config-card-side">
+            {% if not t.active %}<span class="tag tag-muted">已停用</span>{% endif %}
+            <span class="edit-hint">编辑规则</span>
+          </span>
+        </summary>
+        <form class="config-form" data-type-id="{{ t.id }}">
+          {{ reminder_fields(t) }}
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">保存修改</button>
+          </div>
+        </form>
+      </details>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">新增事项类型</h2>
+    <span class="panel-hint">用于建单时选择，并按规则生成定期提醒、临期预警与逾期提醒</span>
+  </div>
+  <div class="panel-body">
+    <form class="config-form" data-type-id="">
+      {{ reminder_fields(none) }}
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">新增类型</button>
+      </div>
+    </form>
+  </div>
+</section>
+{% endif %}
+
+{% if tab == 'roles' %}
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">转交清单</h2>
+    <span class="panel-hint">未销号且经办人已停用的事项需转交 · 共 {{ transfers|length }} 项</span>
+  </div>
+  <div class="panel-body">
+    {% if transfers %}
+    <div class="transfer-list">
+      {% for t in transfers %}
+      <article class="transfer-item">
+        <div class="transfer-main">
+          <a class="cell-title" href="/tasks/{{ t.id }}">{{ t.title }}</a>
+          <div class="cell-sub">{{ t.code }} · {{ t.owner_dept_name }} · 截止 {{ t.due_on }}（{{ t.deadline_text }}）· 原经办人 {{ t.assignee_name or '未指定' }}</div>
+          <div class="transfer-tags">
+            {% if t.assignee_inactive %}<span class="tag tag-warn">经办人已停用</span>{% endif %}
+            {% if t.reviewer_inactive %}<span class="tag tag-warn">审核人已停用</span>{% endif %}
+          </div>
+          {% if t.reviewer_inactive %}
+          <p class="form-hint">审核人已停用：请先在下方“角色权限”中为该部门指定审核人，再核对存量事项的审核人。</p>
+          {% endif %}
+        </div>
+        <div class="transfer-side">
+          {% if t.assignee_inactive %}
+          <select class="select" data-transfer-select="{{ t.id }}" aria-label="选择接收经办人">
+            <option value="">选择接收人</option>
+            {% for m in t.candidate_assignees %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}</option>{% endfor %}
+          </select>
+          <button type="button" class="btn btn-primary btn-sm" data-transfer-btn="{{ t.id }}" data-version="{{ t.version }}">转交</button>
+          {% endif %}
+        </div>
+        <div class="inline-error" hidden role="alert"></div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="side-empty">当前没有需要转交的事项。</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">部门审核人总览</h2>
+    <span class="panel-hint">部门恰有一位在职负责人时由其审核；负责人缺失或不唯一时取“指定审核人”</span>
+  </div>
+  <div class="panel-body">
+    <div class="table-wrap">
+      <table class="data-table responsive">
+        <thead>
+          <tr><th>部门</th><th>部门负责人（企微通讯录）</th><th>指定审核人</th><th>有效审核人</th><th>状态</th></tr>
+        </thead>
+        <tbody>
+          {% for d in dept_overview %}
+          <tr>
+            <td data-label="部门"><span class="cell-title">{{ d.name }}</span></td>
+            <td data-label="部门负责人">{{ d.leaders|join('、') if d.leaders else '—' }}</td>
+            <td data-label="指定审核人">{{ d.designated.name if d.designated else '—' }}</td>
+            <td data-label="有效审核人">{% if d.effective %}{{ d.effective.name }} <span class="cell-sub">（{{ d.effective_source }}）</span>{% else %}—{% endif %}</td>
+            <td data-label="状态">{% if d.ok %}<span class="tag tag-ok">已就绪</span>{% else %}<span class="tag tag-danger">未确定，需指定</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">成员与角色权限</h2>
+    <span class="panel-hint">共 {{ users|length }} 人 · 点击成员展开编辑</span>
+  </div>
+  <div class="panel-body">
+    <p class="form-hint">部门与负责人信息来源于企业微信通讯录同步（待联调）；角色权限在此配置。管理员可建单、复核销号与配置；高管为只读查看全公司统计、台账与事项；指定审核人在部门负责人缺失或不唯一时承担该部门的指派与审核。</p>
+    <div class="config-list">
+      {% for u in users %}
+      <details class="config-card user-card">
+        <summary class="config-card-summary">
+          <span class="config-card-main">
+            <strong class="config-card-title">{{ u.name }} <span class="muted-uid">{{ u.userid }}</span></strong>
+            <span class="config-card-sub">{% for m in u.depts %}{{ m.name }}{% if m.is_leader %}（负责人）{% endif %}{% if not loop.last %}、{% endif %}{% endfor %}{% if u.position %} · {{ u.position }}{% endif %}</span>
+          </span>
+          <span class="config-card-side">
+            {% if not u.active %}<span class="tag tag-muted">已停用</span>{% endif %}
+            {% for r in u.roles %}
+              {% if r.role == 'admin' %}<span class="tag tag-primary">管理员</span>
+              {% elif r.role == 'exec' %}<span class="tag tag-primary">高管（只读）</span>
+              {% elif r.role == 'reviewer' %}<span class="tag tag-primary">指定审核人 · {{ r.scope_name }}</span>{% endif %}
+            {% else %}
+              <span class="tag">普通成员</span>
+            {% endfor %}
+            <span class="edit-hint">编辑角色</span>
+          </span>
+        </summary>
+        <form class="config-form role-form" data-userid="{{ u.userid }}" data-username="{{ u.name }}">
+          <div class="role-checks">
+            <label class="chip"><input type="checkbox" name="role_admin"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'admin')|list }}><span>战略经营部管理员（建单、复核销号、配置）</span></label>
+            <label class="chip"><input type="checkbox" name="role_exec"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|list }}><span>高管（只读查看全公司统计、台账与事项）</span></label>
+          </div>
+          <div class="field">
+            <span>指定审核人（勾选生效部门，可多选）</span>
+            <div class="chip-group">
+              {% for d in depts %}
+              <label class="chip"><input type="checkbox" name="role_reviewer" value="{{ d.dept_id }}"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'reviewer')|selectattr('scope_dept_id', 'equalto', d.dept_id)|list }}><span>{{ d.name }}</span></label>
+              {% endfor %}
+            </div>
+          </div>
+          <div class="inline-error" hidden role="alert"></div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">保存角色</button>
+          </div>
+        </form>
+      </details>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if tab == 'notifications' %}
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">提醒任务</h2>
+    <span class="panel-hint">
+      {% if dev_mode %}本地模拟发送已开启：未配置企业微信时，消息写入 data/message_log.jsonl{% else %}使用企业微信应用消息发送{% endif %}
+    </span>
+  </div>
+  <div class="panel-body">
+    <div class="inline-info">
+      提醒任务会先按各事项类型的提醒规则生成“定期填报提醒 / 临期预警 / 逾期提醒”（同一提醒不会重复生成），再发送所有待发与失败待重试的消息；事项复核销号后其未发出的提醒自动取消（销号即停）。生产环境由定时任务每 5 分钟执行 <code>python -m app.jobs reminders</code>。
+    </div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary" id="runRemindersBtn">立即执行提醒任务</button>
+    </div>
+    <div class="inline-success" id="reminderResult" hidden></div>
+    <div class="inline-error" id="reminderError" hidden role="alert"></div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">消息通知记录</h2>
+    <span class="panel-hint">最近 {{ notifications|length }} 条（事务性发件箱）</span>
+  </div>
+  <div class="panel-body">
+    {% if notifications %}
+    <div class="table-wrap">
+      <table class="data-table responsive">
+        <thead>
+          <tr><th>生成时间</th><th>接收人</th><th>通知类型</th><th>事项</th><th>内容摘要</th><th>状态</th><th>发送时间 / 说明</th></tr>
+        </thead>
+        <tbody>
+          {% for n in notifications %}
+          <tr>
+            <td data-label="生成时间">{{ n.created_text }}</td>
+            <td data-label="接收人">{{ n.recipient_name or n.recipient_id }}</td>
+            <td data-label="通知类型">{{ n.kind_label }}</td>
+            <td data-label="事项">{% if n.task_id %}<a class="cell-title" href="/tasks/{{ n.task_id }}">{{ n.task_code }}</a>{% else %}—{% endif %}</td>
+            <td data-label="内容摘要" class="cell-excerpt">{{ n.excerpt }}</td>
+            <td data-label="状态">
+              <span class="tag {{ 'tag-ok' if n.status == 'sent' else ('tag-danger' if n.status == 'failed' else 'tag-muted') }}">{{ n.status_label }}</span>
+            </td>
+            <td data-label="发送时间 / 说明">{{ n.sent_text or '—' }}{% if n.last_error %}<div class="cell-sub">{{ '模拟发送（本地开发环境）' if n.last_error == 'mock' else n.last_error }}</div>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty"><p class="empty-title">暂无消息通知记录</p><p class="empty-sub">建单、指派、填报、审核等动作以及提醒任务生成的通知会显示在这里。</p></div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var tab = {{ tab|tojson }};
+
+  function noticeGo(msg, extraTab) {
+    var t = extraTab || tab;
+    DB.go('/admin/config?tab=' + t, msg);
+  }
+
+  // ---------------- 事项类型与提醒规则 ----------------
+  function syncPeriod(form) {
+    var sel = form.querySelector('[name="period"]');
+    if (!sel) return;
+    Array.prototype.forEach.call(form.querySelectorAll('.period-field'), function (el) {
+      el.hidden = el.getAttribute('data-period') !== sel.value;
+    });
+  }
+
+  function buildRule(form) {
+    var period = form.querySelector('[name="period"]').value;
+    var rule = {
+      period: period,
+      time: form.querySelector('[name="time"]').value || '09:00',
+      lead_days: Number(form.querySelector('[name="lead_days"]').value),
+      overdue_every_days: Number(form.querySelector('[name="overdue_every_days"]').value)
+    };
+    if (period === 'weekly') rule.weekday = Number(form.querySelector('[name="weekday"]').value);
+    if (period === 'monthly') rule.day = Number(form.querySelector('[name="day"]').value);
+    if (period === 'interval') rule.every_days = Number(form.querySelector('[name="every_days"]').value);
+    return rule;
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.config-form[data-type-id]'), function (form) {
+    syncPeriod(form);
+    var periodSel = form.querySelector('[name="period"]');
+    if (periodSel) periodSel.addEventListener('change', function () { syncPeriod(form); });
+    form.addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      var errEl = form.querySelector('.inline-error');
+      DB.clearError(errEl);
+      var btn = form.querySelector('button[type="submit"]');
+      var name = form.querySelector('[name="name"]').value.trim();
+      if (!name) { DB.showError(errEl, '请填写类型名称'); return; }
+      var payload = {
+        name: name,
+        active: form.querySelector('[name="active"]').checked,
+        reminder_json: buildRule(form)
+      };
+      var typeId = form.getAttribute('data-type-id');
+      DB.setBusy(btn, true);
+      try {
+        if (typeId) await DB.api('PUT', '/api/v1/task-types/' + typeId, payload);
+        else await DB.api('POST', '/api/v1/task-types', payload);
+        noticeGo('已保存事项类型「' + name + '」', 'types');
+      } catch (e) {
+        DB.setBusy(btn, false);
+        DB.showError(errEl, e.message || '保存失败，请检查填写内容');
+      }
+    });
+  });
+
+  // ---------------- 成员角色 ----------------
+  Array.prototype.forEach.call(document.querySelectorAll('.role-form'), function (form) {
+    form.addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      var errEl = form.querySelector('.inline-error');
+      DB.clearError(errEl);
+      var btn = form.querySelector('button[type="submit"]');
+      var roles = [];
+      if (form.querySelector('[name="role_admin"]').checked) roles.push({ role: 'admin', scope_dept_id: 0 });
+      if (form.querySelector('[name="role_exec"]').checked) roles.push({ role: 'exec', scope_dept_id: 0 });
+      Array.prototype.forEach.call(form.querySelectorAll('[name="role_reviewer"]:checked'), function (cb) {
+        roles.push({ role: 'reviewer', scope_dept_id: Number(cb.value) });
+      });
+      var userid = form.getAttribute('data-userid');
+      var username = form.getAttribute('data-username');
+      DB.setBusy(btn, true);
+      try {
+        await DB.api('PUT', '/api/v1/roles/' + encodeURIComponent(userid), { roles: roles });
+        noticeGo('已更新 ' + username + ' 的角色权限', 'roles');
+      } catch (e) {
+        DB.setBusy(btn, false);
+        DB.showError(errEl, e.message || '保存失败，请检查角色配置');
+      }
+    });
+  });
+
+  // ---------------- 转交 ----------------
+  Array.prototype.forEach.call(document.querySelectorAll('[data-transfer-btn]'), function (btn) {
+    btn.addEventListener('click', async function () {
+      var item = btn.closest('.transfer-item');
+      var errEl = item ? item.querySelector('.inline-error') : null;
+      DB.clearError(errEl);
+      var taskId = btn.getAttribute('data-transfer-btn');
+      var version = Number(btn.getAttribute('data-version'));
+      var sel = document.querySelector('[data-transfer-select="' + taskId + '"]');
+      var assignee = sel ? sel.value : '';
+      if (!assignee) { DB.showError(errEl, '请先选择接收的经办人'); return; }
+      if (!window.confirm('确认将该事项转交给所选经办人？')) return;
+      DB.setBusy(btn, true);
+      try {
+        await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', { action: 'transfer', version: version, assignee_id: assignee });
+        noticeGo('已完成转交', 'roles');
+      } catch (e) {
+        DB.setBusy(btn, false);
+        var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
+        DB.showError(errEl, (e.message || '转交失败') + extra);
+      }
+    });
+  });
+
+  // ---------------- 提醒任务 ----------------
+  var runBtn = document.getElementById('runRemindersBtn');
+  if (runBtn) {
+    runBtn.addEventListener('click', async function () {
+      var okEl = document.getElementById('reminderResult');
+      var errEl = document.getElementById('reminderError');
+      okEl.hidden = true;
+      DB.clearError(errEl);
+      DB.setBusy(runBtn, true, '正在执行…');
+      try {
+        var r = await DB.api('POST', '/api/v1/jobs/reminders', {});
+        var channel = r.provider === 'wecom' ? '企业微信' : (r.provider === 'mock' ? '本地模拟发送（写入 message_log.jsonl）' : '未配置通道');
+        okEl.textContent = '已执行：扫描在办事项 ' + r.scanned + ' 项，新生成提醒 ' + r.planned + ' 条；本次发送 ' + r.sent + ' 条，失败 ' + r.failed + ' 条，取消 ' + r.cancelled + ' 条；发送通道：' + channel + '。页面即将刷新…';
+        okEl.hidden = false;
+        setTimeout(function () { location.href = '/admin/config?tab=notifications'; }, 1400);
+      } catch (e) {
+        DB.showError(errEl, e.message || '执行失败');
+      }
+      DB.setBusy(runBtn, false);
+    });
+  }
+})();
+</script>
+{% endblock %}

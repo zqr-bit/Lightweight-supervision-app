@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ status_code }} · {{ error_code }}{% endblock %}
+{% block content %}
+<section class="panel error-panel">
+  <div class="error-code">{{ status_code }}</div>
+  <h1 class="error-title">{{ error_message }}</h1>
+  <p class="error-sub">错误代码：{{ error_code }}</p>
+  <div class="error-actions">
+    <a class="btn btn-primary" href="/">返回首页</a>
+    {% if user %}
+    <button type="button" class="btn btn-outline" onclick="history.back()">返回上一页</button>
+    {% else %}
+    <a class="btn btn-outline" href="/login">重新登录</a>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

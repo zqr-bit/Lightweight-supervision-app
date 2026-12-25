@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% block title %}统计分析{% endblock %}
+{% block container_class %} container-wide{% endblock %}
+{% block content %}
+<form class="filter-bar ledger-filter" method="get" action="/stats">
+  <div class="filter-fields">
+    <label class="filter-field filter-date">
+      <span>统计日（可回看历史）</span>
+      <input class="input" type="date" name="as_of" value="{{ f_as_of }}">
+    </label>
+    <label class="filter-field">
+      <span>事项类型</span>
+      <select class="select" name="type_id">
+        <option value="">全部类型</option>
+        {% for t in types %}<option value="{{ t.id }}"{{ ' selected' if f_type == t.id }}>{{ t.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="filter-field">
+      <span>主办部门</span>
+      <select class="select" name="dept_id">
+        <option value="">全部部门</option>
+        {% for d in dept_choices %}<option value="{{ d.dept_id }}"{{ ' selected' if f_dept == d.dept_id }}>{{ d.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">查看</button>
+      <a class="btn btn-outline" href="/stats">重置</a>
+    </div>
+  </div>
+</form>
+
+<section class="kpi-grid" aria-label="核心指标">
+  <a class="kpi kpi-link" href="{{ ledger_url('due') }}">
+    <span class="kpi-label">已到期事项</span>
+    <span class="kpi-value">{{ t.expired }}</span>
+    <span class="kpi-hint">截止日 ≤ {{ stats.as_of }} · 点击查看清单</span>
+  </a>
+  <a class="kpi kpi-link" href="{{ ledger_url('closed') }}">
+    <span class="kpi-label">已闭环（已销号）</span>
+    <span class="kpi-value">{{ t.closed }}</span>
+    <span class="kpi-hint">其中超期关闭 {{ t.overdue_closed }} 项</span>
+  </a>
+  <div class="kpi">
+    <span class="kpi-label">闭环率</span>
+    <span class="kpi-value">{{ t.close_rate_text }}</span>
+    <span class="kpi-hint">已闭环 {{ t.closed }} / 已到期 {{ t.expired }}</span>
+  </div>
+  <div class="kpi">
+    <span class="kpi-label">如期闭环率</span>
+    <span class="kpi-value">{{ t.on_time_rate_text }}</span>
+    <span class="kpi-hint">按时闭环 {{ t.on_time }} / 已到期 {{ t.expired }}</span>
+  </div>
+</section>
+
+<section class="kpi-grid kpi-grid-sm" aria-label="状态分布">
+  <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('on_time') }}">
+    <span class="kpi-label">按时关闭</span>
+    <span class="kpi-value">{{ t.on_time }}</span>
+    <span class="kpi-hint kpi-ok">销号日 ≤ 截止日</span>
+  </a>
+  <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('late_closed') }}">
+    <span class="kpi-label">超期关闭</span>
+    <span class="kpi-value">{{ t.overdue_closed }}</span>
+    <span class="kpi-hint kpi-warn">销号日晚于截止日</span>
+  </a>
+  <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('overdue_open') }}">
+    <span class="kpi-label">超期推进中</span>
+    <span class="kpi-value">{{ t.overdue_open }}</span>
+    <span class="kpi-hint kpi-danger">已到期仍未销号</span>
+  </a>
+  <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('not_due') }}">
+    <span class="kpi-label">尚未到期</span>
+    <span class="kpi-value">{{ t.not_due }}</span>
+    <span class="kpi-hint">截止日晚于统计日</span>
+  </a>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">统计口径</h2>
+    <span class="panel-hint">统计范围：{{ scope_note }} · 统计日 {{ stats.as_of }}</span>
+  </div>
+  <div class="panel-body">
+    <ul class="rule-list">
+      <li><strong>分母</strong>：统计日已到期事项（截止日 ≤ 统计日）。</li>
+      <li><strong>已闭环</strong>：在统计日前经战略经营部复核销号（以销号日期为准）。</li>
+      <li><strong>按时闭环</strong>：已闭环且销号日 ≤ 截止日；<strong>超期关闭</strong>：销号日晚于截止日。</li>
+      <li><strong>闭环率</strong> = 已闭环 ÷ 已到期；<strong>如期闭环率</strong> = 按时闭环 ÷ 已到期；分母为 0 显示“—”。</li>
+      <li>部门按<strong>主办部门</strong>归属，协办不重复计数；点击数字查看对应清单。</li>
+    </ul>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">部门明细</h2>
+    <span class="panel-hint">点击数字进入清单 · 点击部门名称按该部门查看</span>
+  </div>
+  <div class="panel-body">
+    {% if dept_rows %}
+    <p class="table-scroll-hint">左右滑动表格查看完整指标</p>
+    <div class="table-wrap">
+      <table class="data-table stats-table">
+        <thead>
+          <tr>
+            <th>部门</th>
+            <th class="num">已到期</th>
+            <th class="num">已闭环</th>
+            <th class="num">按时闭环</th>
+            <th class="num">超期关闭</th>
+            <th class="num">超期推进中</th>
+            <th class="num">尚未到期</th>
+            <th class="num">闭环率</th>
+            <th class="num">如期闭环率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in dept_rows %}
+          <tr>
+            <td>
+              <a class="cell-title{{ ' is-current' if f_dept == r.dept_id }}" href="{{ stats_url(r.dept_id) }}">{{ r.name }}</a>
+              <div class="cell-sub">共 {{ r.tasks }} 项</div>
+            </td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('due', r.dept_id) }}">{{ r.expired }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('closed', r.dept_id) }}">{{ r.closed }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('on_time', r.dept_id) }}">{{ r.on_time }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('late_closed', r.dept_id) }}">{{ r.overdue_closed }}</a></td>
+            <td class="num"><a class="num-link{{ ' is-warn' if r.overdue_open > 0 }}" href="{{ ledger_url('overdue_open', r.dept_id) }}">{{ r.overdue_open }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('not_due', r.dept_id) }}">{{ r.not_due }}</a></td>
+            <td class="num rate">{{ r.close_rate_text }}</td>
+            <td class="num rate">{{ r.on_time_rate_text }}</td>
+          </tr>
+          {% endfor %}
+          <tr class="total-row">
+            <td>合计{% if f_dept %}（当前筛选）{% endif %}</td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('due') }}">{{ t.expired }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('closed') }}">{{ t.closed }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('on_time') }}">{{ t.on_time }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('late_closed') }}">{{ t.overdue_closed }}</a></td>
+            <td class="num"><a class="num-link{{ ' is-warn' if t.overdue_open > 0 }}" href="{{ ledger_url('overdue_open') }}">{{ t.overdue_open }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('not_due') }}">{{ t.not_due }}</a></td>
+            <td class="num rate">{{ t.close_rate_text }}</td>
+            <td class="num rate">{{ t.on_time_rate_text }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty"><p class="empty-title">当前筛选范围内没有事项</p><p class="empty-sub">可以调整统计日、类型或部门筛选。</p></div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2 class="panel-title">按类型统计</h2>
+    <span class="panel-hint">点击类型名称按该类型查看</span>
+  </div>
+  <div class="panel-body">
+    {% if type_rows %}
+    <p class="table-scroll-hint">左右滑动表格查看完整指标</p>
+    <div class="table-wrap">
+      <table class="data-table stats-table">
+        <thead>
+          <tr>
+            <th>类型</th>
+            <th class="num">已到期</th>
+            <th class="num">已闭环</th>
+            <th class="num">按时闭环</th>
+            <th class="num">超期关闭</th>
+            <th class="num">超期推进中</th>
+            <th class="num">闭环率</th>
+            <th class="num">如期闭环率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in type_rows %}
+          <tr>
+            <td>
+              <a class="cell-title{{ ' is-current' if f_type == r.type_id }}" href="{{ stats_url(none, r.type_id) }}">{{ r.name }}</a>
+              <div class="cell-sub">共 {{ r.tasks }} 项</div>
+            </td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('due', none, r.type_id) }}">{{ r.expired }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('closed', none, r.type_id) }}">{{ r.closed }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('on_time', none, r.type_id) }}">{{ r.on_time }}</a></td>
+            <td class="num"><a class="num-link" href="{{ ledger_url('late_closed', none, r.type_id) }}">{{ r.overdue_closed }}</a></td>
+            <td class="num"><a class="num-link{{ ' is-warn' if r.overdue_open > 0 }}" href="{{ ledger_url('overdue_open', none, r.type_id) }}">{{ r.overdue_open }}</a></td>
+            <td class="num rate">{{ r.close_rate_text }}</td>
+            <td class="num rate">{{ r.on_time_rate_text }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="side-empty">当前筛选范围内没有按类型可统计的事项。</p>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

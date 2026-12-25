@@ -1,0 +1,968 @@
+"""经营督办 · FastAPI 入口：页面路由、/api/v1 接口、会话登录与企微授权。"""
+
+from __future__ import annotations
+
+import base64
+import functools
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import time
+import traceback
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from fastapi import Body, Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response,
+)
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from . import config, db, jobs, minutes, wecom, workflow
+from .timeutil import cn_date, md, now_bj, today_bj
+from .workflow import AppError
+
+BASE_DIR = Path(__file__).resolve().parent
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+SESSION_SALT = "db-session-v1"
+OAUTH_STATE_SALT = "db-oauth-state-v1"
+
+
+# ---------------------------------------------------------------------------
+# 签名令牌（标准库 HMAC-SHA256，带时间戳；用于会话 Cookie 与 OAuth state）
+# ---------------------------------------------------------------------------
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _token_sig(body: str, salt: str) -> str:
+    key = (salt + ":" + config.SECRET_KEY).encode("utf-8")
+    return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def dumps_token(data: dict, salt: str) -> str:
+    payload = dict(data)
+    payload["ts"] = int(time.time())
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    body = _b64e(raw)
+    return body + "." + _token_sig(body, salt)
+
+
+def loads_token(token: str | None, salt: str, max_age: int) -> dict | None:
+    """校验签名与有效期；无效、被篡改或过期返回 None。"""
+    if not token or "." not in token:
+        return None
+    body, sig = token.rsplit(".", 1)
+    if not hmac.compare_digest(sig, _token_sig(body, salt)):
+        return None
+    try:
+        data = json.loads(_b64d(body).decode("utf-8"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    ts = data.get("ts")
+    if not isinstance(ts, (int, float)):
+        return None
+    now = time.time()
+    if now - ts > max_age or ts - now > 120:
+        return None
+    return {k: v for k, v in data.items() if k != "ts"}
+
+
+# ---------------------------------------------------------------------------
+# 启动初始化
+# ---------------------------------------------------------------------------
+
+def bootstrap_database() -> None:
+    """首次启动自动建表；本地开发环境数据为空时写入演示数据。"""
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not config.DB_PATH.exists():
+        db.init_db()
+    conn = db.get_conn()
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        if not has_table:
+            conn.close()
+            db.init_db()
+            conn = db.get_conn()
+        empty = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] == 0
+        if empty and config.DEV_MODE:
+            conn.close()
+            from . import seed
+            seed.seed_demo(db.get_conn())
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bootstrap_database()
+    yield
+
+
+app = FastAPI(title="金开新能 · 经营督办", version="1.0.0", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+
+# ---------------------------------------------------------------------------
+# 会话与登录
+# ---------------------------------------------------------------------------
+
+def make_session_token(userid: str) -> str:
+    return dumps_token({"u": userid}, SESSION_SALT)
+
+
+def read_session_userid(request: Request) -> str | None:
+    token = request.cookies.get(config.SESSION_COOKIE)
+    data = loads_token(token, SESSION_SALT, config.SESSION_MAX_AGE)
+    if not data:
+        return None
+    uid = data.get("u")
+    return str(uid) if uid else None
+
+
+def safe_next(next_url: str | None, default: str = "/") -> str:
+    """仅允许站内相对路径，防止开放重定向。"""
+    if not next_url or not isinstance(next_url, str):
+        return default
+    if not next_url.startswith("/") or next_url.startswith("//") or "\\" in next_url:
+        return default
+    if next_url.startswith(("/auth/", "/login", "/logout", "/static/")):
+        return default
+    return next_url
+
+
+def set_session_cookie(response: Response, userid: str) -> None:
+    response.set_cookie(
+        config.SESSION_COOKIE, make_session_token(userid),
+        max_age=config.SESSION_MAX_AGE, httponly=True, samesite="lax",
+        secure=config.BASE_URL.startswith("https://"), path="/",
+    )
+
+
+class PageRedirect(Exception):
+    def __init__(self, url: str):
+        self.url = url
+
+
+def _login_redirect_url(request: Request) -> str:
+    target = request.url.path + (("?" + request.url.query) if request.url.query else "")
+    return "/auth/wecom/login?next=" + quote(target, safe="/?=&")
+
+
+def page_user(request: Request, conn) -> dict:
+    uid = read_session_userid(request)
+    if not uid:
+        raise PageRedirect(_login_redirect_url(request))
+    user = workflow.user_context(conn, uid)
+    if not user:
+        raise PageRedirect(_login_redirect_url(request))
+    return user
+
+
+def api_user(request: Request, conn) -> dict:
+    uid = read_session_userid(request)
+    if not uid:
+        raise AppError(401, "UNAUTHENTICATED", "未登录或会话已过期，请重新登录")
+    user = workflow.user_context(conn, uid)
+    if not user:
+        raise AppError(401, "UNAUTHENTICATED", "账号不存在或已停用")
+    return user
+
+
+def get_conn():
+    conn = db.get_conn()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _opt_int(value) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _opt_date(value) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def base_ctx(request: Request, user: dict | None, *, active: str = "", banner_title: str = "",
+             banner_summary: str = "") -> dict:
+    can_manage = bool(user and (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]))
+    return {
+        "request": request,
+        "user": user,
+        "dev_mode": config.DEV_MODE,
+        "active_nav": active,
+        "banner_title": banner_title,
+        "banner_summary": banner_summary,
+        "show_ledger": can_manage,
+        "show_stats": can_manage,
+        "is_home": request.url.path == "/",
+        "current_path": request.url.path + (("?" + request.url.query) if request.url.query else ""),
+        "notice": request.query_params.get("notice"),
+    }
+
+
+def render(request: Request, name: str, ctx: dict, status_code: int = 200):
+    return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+
+def _error_page(request: Request, status_code: int, code: str, message: str,
+                user: dict | None = None):
+    conn = db.get_conn()
+    try:
+        if user is None:
+            uid = read_session_userid(request)
+            if uid:
+                user = workflow.user_context(conn, uid)
+    finally:
+        conn.close()
+    ctx = base_ctx(request, user, active="")
+    ctx.update({"status_code": status_code, "error_code": code, "error_message": message})
+    return render(request, "error.html", ctx, status_code=status_code)
+
+
+# ---------------------------------------------------------------------------
+# 异常处理
+# ---------------------------------------------------------------------------
+
+def _wants_json(request: Request) -> bool:
+    path = request.url.path
+    return path.startswith("/api/") or path.startswith("/callbacks/") or path == "/healthz"
+
+
+@app.exception_handler(PageRedirect)
+async def page_redirect_handler(request: Request, exc: PageRedirect):
+    return RedirectResponse(exc.url, status_code=302)
+
+
+@app.exception_handler(AppError)
+async def app_error_handler(request: Request, exc: AppError):
+    if _wants_json(request):
+        payload = {"code": exc.code, "message": exc.message}
+        if exc.extra:
+            payload.update(exc.extra)
+        return JSONResponse(payload, status_code=exc.status_code)
+    return _error_page(request, exc.status_code, exc.code, exc.message)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    first = errors[0] if errors else {}
+    loc = ".".join(str(x) for x in first.get("loc", []) if x not in ("body", "query", "path"))
+    message = f"请求参数不合规：{loc} {first.get('msg', '')}".strip()
+    if _wants_json(request):
+        return JSONResponse({"code": "VALIDATION_ERROR", "message": message}, status_code=422)
+    return _error_page(request, 422, "VALIDATION_ERROR", message)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if _wants_json(request):
+        code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(exc.status_code, "HTTP_ERROR")
+        return JSONResponse({"code": code, "message": str(exc.detail)}, status_code=exc.status_code)
+    if exc.status_code == 404:
+        return _error_page(request, 404, "NOT_FOUND", "页面不存在或已被移除")
+    return _error_page(request, exc.status_code, "HTTP_ERROR", str(exc.detail))
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    traceback.print_exc()
+    if _wants_json(request):
+        return JSONResponse({"code": "INTERNAL_ERROR", "message": "服务暂时不可用，请稍后重试"}, status_code=500)
+    return _error_page(request, 500, "INTERNAL_ERROR", "服务暂时不可用，请稍后重试")
+
+
+# ---------------------------------------------------------------------------
+# 认证路由：模拟登录（仅本地）+ 企业微信授权
+# ---------------------------------------------------------------------------
+
+def _login_users(conn) -> list[dict]:
+    depts = {r["dept_id"]: r["name"] for r in conn.execute("SELECT dept_id, name FROM departments").fetchall()}
+    out = []
+    for u in conn.execute(
+        """SELECT u.* FROM users u WHERE u.active = 1 AND EXISTS (SELECT 1 FROM memberships m WHERE m.userid = u.userid)
+           ORDER BY (SELECT MIN(d.sort) FROM memberships m JOIN departments d ON d.dept_id = m.dept_id WHERE m.userid = u.userid), u.userid"""
+    ).fetchall():
+        user = dict(u)
+        mems = conn.execute(
+            """SELECT m.dept_id, m.is_leader FROM memberships m JOIN departments d ON d.dept_id = m.dept_id
+               WHERE m.userid = ? ORDER BY m.is_leader DESC, d.sort""", (user["userid"],)
+        ).fetchall()
+        roles = conn.execute("SELECT role, scope_dept_id FROM roles WHERE userid = ?", (user["userid"],)).fetchall()
+        tags = []
+        dept_text = "、".join(depts.get(m["dept_id"], "") + ("（负责人）" if m["is_leader"] else "") for m in mems)
+        for r in roles:
+            if r["role"] == "admin":
+                tags.append("战略经营部管理员")
+            elif r["role"] == "exec":
+                tags.append("高管（只读）")
+            elif r["role"] == "reviewer":
+                tags.append(f"指定审核人 · {depts.get(r['scope_dept_id'], '')}")
+        if any(m["is_leader"] for m in mems):
+            tags.append("部门负责人")
+        if not tags:
+            tags.append("经办人")
+        out.append({
+            "userid": user["userid"], "name": user["name"], "position": user["position"],
+            "dept_text": dept_text, "tags": tags, "dept_id": mems[0]["dept_id"] if mems else 0,
+        })
+    out.sort(key=lambda x: (x["dept_id"], x["userid"]))
+    return out
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request, conn=Depends(get_conn), next: str = "/"):
+    if not config.DEV_MODE:
+        return _error_page(request, 403, "MOCK_LOGIN_DISABLED", "生产环境已关闭模拟登录，请从企业微信工作台进入本应用。")
+    next_url = safe_next(next)
+    uid = read_session_userid(request)
+    current_user = workflow.user_context(conn, uid) if uid else None
+    ctx = base_ctx(request, None, active="")
+    ctx.update({"users": _login_users(conn), "next": next_url, "current_user": current_user, "error": None})
+    return render(request, "login.html", ctx)
+
+
+@app.post("/login")
+def login_submit(request: Request, conn=Depends(get_conn), userid: str = Form(""), next: str = Form("/")):
+    if not config.DEV_MODE:
+        return _error_page(request, 403, "MOCK_LOGIN_DISABLED", "生产环境已关闭模拟登录，请从企业微信工作台进入本应用。")
+    user = workflow.user_context(conn, userid.strip())
+    if not user:
+        ctx = base_ctx(request, None, active="")
+        ctx.update({"users": _login_users(conn), "next": safe_next(next), "current_user": None,
+                    "error": "该模拟成员不存在或已停用，请重新选择。"})
+        return render(request, "login.html", ctx, status_code=400)
+    resp = RedirectResponse(safe_next(next), status_code=302)
+    set_session_cookie(resp, userid.strip())
+    return resp
+
+
+@app.get("/logout")
+def logout(request: Request):
+    target = "/login" if config.DEV_MODE else "/auth/wecom/login"
+    resp = RedirectResponse(target, status_code=302)
+    resp.delete_cookie(config.SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.get("/auth/wecom/login")
+def wecom_login(request: Request, next: str = "/"):
+    """企业微信网页授权入口：校验配置后跳转企微授权页；开发环境未配置时转入模拟登录。"""
+    next_url = safe_next(next)
+    if not wecom.is_configured():
+        if config.DEV_MODE:
+            return RedirectResponse("/login?next=" + quote(next_url), status_code=302)
+        return _error_page(request, 503, "WECOM_NOT_CONFIGURED",
+                           "企业微信登录尚未配置（待联调）：请管理员配置 WECOM_CORP_ID、WECOM_AGENT_ID、WECOM_SECRET 环境变量后重启应用。")
+    state = secrets.token_urlsafe(24)
+    try:
+        url = wecom.build_oauth_url(state, f"{config.BASE_URL}/auth/wecom/callback")
+    except wecom.WecomError as exc:
+        return _error_page(request, 502, "WECOM_ERROR", f"企业微信授权地址生成失败：{exc}")
+    token = dumps_token({"state": state, "next": next_url, "n": secrets.token_hex(4)}, OAUTH_STATE_SALT)
+    resp = RedirectResponse(url, status_code=302)
+    resp.set_cookie(
+        config.OAUTH_STATE_COOKIE, token, max_age=config.OAUTH_STATE_MAX_AGE,
+        httponly=True, samesite="lax", secure=config.BASE_URL.startswith("https://"),
+        path="/auth/wecom",
+    )
+    return resp
+
+
+@app.get("/auth/wecom/callback")
+def wecom_callback(request: Request, conn=Depends(get_conn), code: str = "", state: str = ""):
+    """企业微信授权回调：校验一次性 state → code 换取成员身份 → 建立会话并返回原事项。"""
+    token = request.cookies.get(config.OAUTH_STATE_COOKIE)
+    if not token or not code or not state:
+        return _error_page(request, 400, "OAUTH_STATE_INVALID", "登录请求不完整或已失效，请重新从企业微信进入。")
+    data = loads_token(token, OAUTH_STATE_SALT, config.OAUTH_STATE_MAX_AGE)
+    if not data:
+        return _error_page(request, 400, "OAUTH_STATE_INVALID", "登录请求已失效，请重新从企业微信进入。")
+    expected = str(data.get("state", ""))
+    if not expected or not hmac.compare_digest(expected, state):
+        return _error_page(request, 400, "OAUTH_STATE_INVALID", "登录状态校验失败，请重新从企业微信进入。")
+    next_url = safe_next(data.get("next") or "/")
+    if not wecom.is_configured():
+        return _error_page(request, 503, "WECOM_NOT_CONFIGURED", "企业微信登录尚未配置（待联调）。")
+    try:
+        userid = wecom.get_userid_by_code(code)
+    except wecom.WecomError as exc:
+        return _error_page(request, 502, "WECOM_LOGIN_FAILED", f"企业微信登录失败：{exc}")
+    user = workflow.user_context(conn, userid)
+    if not user:
+        resp = _error_page(request, 403, "ACCOUNT_NOT_AVAILABLE",
+                           "账号尚未同步到本应用或已停用，请联系战略经营部管理员。")
+        resp.delete_cookie(config.OAUTH_STATE_COOKIE, path="/auth/wecom")
+        return resp
+    resp = RedirectResponse(next_url, status_code=302)
+    # 一次性 state：回调成功后立即失效（重放同一链接会因缺少 state cookie 被拒绝）
+    resp.delete_cookie(config.OAUTH_STATE_COOKIE, path="/auth/wecom")
+    set_session_cookie(resp, userid)
+    return resp
+
+
+@app.get("/callbacks/wecom")
+@app.post("/callbacks/wecom")
+def wecom_callbacks():
+    return JSONResponse(
+        {"code": "NOT_IMPLEMENTED", "message": "通讯录变更回调未启用（待联调），当前依赖 python -m app.jobs sync-org 定时同步"},
+        status_code=501,
+    )
+
+
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok", "env": config.APP_ENV, "dev_mode": config.DEV_MODE, "time": now_bj().isoformat()}
+
+
+# ---------------------------------------------------------------------------
+# 页面路由
+# ---------------------------------------------------------------------------
+
+@app.get("/", response_class=HTMLResponse)
+def page_home(request: Request, conn=Depends(get_conn),
+              tab: str = "todo", type_id: str = "", dept_id: str = "", due: str = ""):
+    user = page_user(request, conn)
+    tab = tab if tab in ("todo", "related", "closed") else "todo"
+    tid, did = _opt_int(type_id), _opt_int(dept_id)
+    due_filter = due if due in ("overdue", "today", "3d", "7d", "month") else ""
+    today = today_bj()
+    data = workflow.home_data(conn, user, today=today, type_id=tid, dept_id=did, due_filter=due_filter or None)
+    items = data[tab]
+    ctx = base_ctx(request, user, active="home", banner_title="我的待办", banner_summary=data["summary"])
+    ctx.update({
+        "tab": tab, "items": items, "counts": data["counts"], "data": data,
+        "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
+        "f_type": tid, "f_dept": did, "f_due": due_filter,
+        "today_text": cn_date(today), "today_iso": today.isoformat(),
+        "has_filter": bool(tid or did or due_filter),
+    })
+    return render(request, "home.html", ctx)
+
+
+@app.get("/ledger", response_class=HTMLResponse)
+def page_ledger(request: Request, conn=Depends(get_conn),
+                q: str = "", type_id: str = "", dept_id: str = "", bucket: str = "",
+                as_of: str = "", page: str = "1"):
+    user = page_user(request, conn)
+    scope_depts = workflow.stats_scope_depts(conn, user)
+    tid, did = _opt_int(type_id), _opt_int(dept_id)
+    page_no = max(1, _opt_int(page) or 1)
+    as_of_date = _opt_date(as_of) or today_bj()
+    bucket = bucket if bucket in workflow.BUCKET_SQL else ""
+    if scope_depts is not None and did is not None and did not in scope_depts:
+        raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的事项")
+    if scope_depts is not None and not scope_depts:
+        # 仅与本人相关（无管理范围）时不会进入台账页，此处兜底
+        raise AppError(403, "FORBIDDEN", "你没有权限查看督办台账")
+    page_size = 10
+    res = workflow.list_tasks(conn, user, dept_id=did, type_id=tid, bucket=bucket or None,
+                              as_of=as_of_date, q=q or None, page=page_no, page_size=page_size)
+    total = res["total"]
+    total_pages = max(1, math.ceil(total / page_size))
+    base_params = {k: v for k, v in {"q": q, "type_id": tid, "dept_id": did, "bucket": bucket,
+                                     "as_of": (as_of_date.isoformat() if bucket else "")}.items() if v not in (None, "")}
+
+    def page_url(n: int) -> str:
+        params = dict(base_params)
+        if n > 1:
+            params["page"] = n
+        return "/ledger" + ("?" + urlencode(params) if params else "")
+
+    summary = f"共 {total} 项事项"
+    if bucket:
+        summary += f" · 统计日 {as_of_date.isoformat()} · {workflow.BUCKET_LABELS[bucket]}"
+    ctx = base_ctx(request, user, active="ledger", banner_title="督办台账", banner_summary=summary)
+    ctx.update({
+        "items": res["items"], "total": total, "page": page_no, "total_pages": total_pages,
+        "has_prev": page_no > 1, "has_next": page_no < total_pages,
+        "prev_url": page_url(page_no - 1), "next_url": page_url(page_no + 1),
+        "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
+        "f_q": q, "f_type": tid, "f_dept": did, "f_bucket": bucket,
+        "bucket_options": workflow.BUCKET_LABELS,
+        "bucket_label": workflow.BUCKET_LABELS.get(bucket, ""),
+        "f_as_of": as_of_date.isoformat() if bucket else "",
+        "clear_bucket_url": "/ledger" + ("?" + urlencode({k: v for k, v in base_params.items() if k not in ("bucket", "as_of")}) if len(base_params) > 1 else ""),
+        "today_iso": today_bj().isoformat(),
+    })
+    return render(request, "ledger.html", ctx)
+
+
+@app.get("/tasks/new", response_class=HTMLResponse)
+def page_task_new(request: Request, conn=Depends(get_conn)):
+    user = page_user(request, conn)
+    if not user["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可新建督办事项")
+    types = [t for t in workflow.list_task_types(conn) if t["active"]]
+    depts = workflow.dept_options(conn)
+    reviewers = workflow.dept_reviewer_map(conn)
+    reviewer_json = {}
+    for d in depts:
+        rv = reviewers.get(d["dept_id"])
+        reviewer_json[str(d["dept_id"])] = None if not rv else {
+            "userid": rv["userid"], "name": rv["name"],
+            "source_label": "部门负责人" if rv["source"] == "leader" else "指定审核人",
+        }
+    samples = []
+    if config.SAMPLES_DIR.exists():
+        for p in sorted(config.SAMPLES_DIR.glob("*.txt")):
+            samples.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
+    today = today_bj()
+    ctx = base_ctx(request, user, active="ledger", banner_title="新建督办事项",
+                   banner_summary="上传会议纪要，核对提取结果，选择主协办部门与期限后确认派发。")
+    ctx.update({
+        "types": types, "depts": depts, "samples": samples,
+        "reviewer_json": reviewer_json,
+        "today_iso": today.isoformat(),
+        "default_due": (today + __import__("datetime").timedelta(days=7)).isoformat(),
+        "allowed_exts": "PDF、Word(docx)、文本(txt/md)",
+        "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
+    })
+    return render(request, "task_new.html", ctx)
+
+
+@app.get("/tasks/{task_id}", response_class=HTMLResponse)
+def page_task_detail(request: Request, conn=Depends(get_conn), task_id: int = 0):
+    user = page_user(request, conn)
+    task = workflow.get_task_detail(conn, user, task_id)
+    ctx = base_ctx(request, user, active="home" if not (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]) else "ledger",
+                   banner_title=task["title"],
+                   banner_summary=f"{task['code']} · {task['type_name']} · 主办 {task['owner_dept_name']} · 截止 {task['due_on']}（{task['deadline_text']}）")
+    ctx.update({"task": task, "events": task["events"]})
+    return render(request, "task_detail.html", ctx)
+
+
+@app.get("/tasks/{task_id}/fill", response_class=HTMLResponse)
+def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, mode: str = "progress"):
+    user = page_user(request, conn)
+    task = workflow.get_task_detail(conn, user, task_id)
+    if task["stage"] != "working":
+        return RedirectResponse(f"/tasks/{task_id}?notice=" + quote("当前阶段无需填报，请查看事项详情。"), status_code=302)
+    if task["assignee_id"] != user["userid"]:
+        raise AppError(403, "FORBIDDEN", "仅该事项的经办人可填报进度或申请闭环")
+    last_note = ""
+    for e in reversed(task["events"]):
+        if e["action"] in ("report", "submit_close"):
+            last_note = e["note"]
+            break
+    fill_mode = "close" if mode == "close" else "progress"
+    ctx = base_ctx(request, user, active="home", banner_title=("申请闭环" if fill_mode == "close" else "填报进度"),
+                   banner_summary=f"{task['code']} · {task['title']} · 截止 {task['due_on']}（{task['deadline_text']}）")
+    ctx.update({
+        "task": task, "mode": fill_mode,
+        "last_note": last_note,
+        "reviewer_name": task["reviewer_name"],
+        "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
+    })
+    return render(request, "task_fill.html", ctx)
+
+
+_REVIEW_PAGE = {
+    "progress_review": {"title": "负责人审核", "action": "confirm_progress", "confirm_label": "确认进度",
+                        "confirm_done": "已确认进度", "lead": "经办人已提交工作进度，请确认是否属实并继续推进。"},
+    "dept_review": {"title": "负责人审核", "action": "approve_dept", "confirm_label": "审核通过",
+                    "confirm_done": "已审核通过，提交战略经营部复核", "lead": "经办人已提交闭环申请及证明附件，请审核是否通过。"},
+    "final_review": {"title": "战略经营部复核", "action": "approve_final", "confirm_label": "复核通过并销号",
+                     "confirm_done": "已复核通过，事项正式销号", "lead": "主办部门审核已通过，请复核材料后决定是否销号。"},
+}
+
+
+@app.get("/tasks/{task_id}/review", response_class=HTMLResponse)
+def page_task_review(request: Request, conn=Depends(get_conn), task_id: int = 0):
+    user = page_user(request, conn)
+    row = workflow.get_task_row_or_404(conn, task_id)
+    stage = row["stage"]
+    if stage not in _REVIEW_PAGE:
+        return RedirectResponse(f"/tasks/{task_id}?notice=" + quote("当前阶段无需审核，请查看事项详情。"), status_code=302)
+    cfg = _REVIEW_PAGE[stage]
+    allowed = workflow.allowed_actions(conn, user, row)
+    if cfg["action"] not in allowed:
+        if stage == "final_review":
+            msg = "当前环节仅战略经营部可复核销号"
+        else:
+            msg = "当前环节仅主办部门负责人可审核"
+        raise AppError(403, "FORBIDDEN", msg)
+    task = workflow.get_task_detail(conn, user, task_id)
+    submit_event = None
+    for e in reversed(task["events"]):
+        if e["action"] in ("report", "submit_close"):
+            submit_event = e
+            break
+    ctx = base_ctx(request, user, active="home", banner_title=cfg["title"],
+                   banner_summary=f"{task['code']} · {task['title']} · 截止 {task['due_on']}")
+    if stage == "progress_review":
+        steps = [{"label": "经办人填报进度", "state": "done"},
+                 {"label": "负责人确认进度", "state": "current"},
+                 {"label": "继续推进 / 申请闭环", "state": "todo"}]
+    else:
+        steps = [
+            {"label": "经办人提交闭环", "state": "done"},
+            {"label": "负责人审核", "state": "done" if stage == "final_review" else "current"},
+            {"label": "战略经营部复核", "state": "current" if stage == "final_review" else "todo"},
+            {"label": "正式销号", "state": "todo"},
+        ]
+    ctx.update({
+        "task": task, "events_desc": list(reversed(task["events"])),
+        "stage": stage, "cfg": cfg, "steps": steps, "submit_event": submit_event,
+        "reviewer_display": f"{task['owner_dept_name']} · {task['reviewer_name']}",
+    })
+    return render(request, "task_review.html", ctx)
+
+
+@app.get("/stats", response_class=HTMLResponse)
+def page_stats(request: Request, conn=Depends(get_conn), as_of: str = "", dept_id: str = "", type_id: str = ""):
+    user = page_user(request, conn)
+    if not (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]):
+        raise AppError(403, "FORBIDDEN", "你没有权限查看统计分析")
+    restrict = workflow.stats_scope_depts(conn, user)
+    did, tid = _opt_int(dept_id), _opt_int(type_id)
+    as_of_date = _opt_date(as_of) or today_bj()
+    if restrict is not None and did is not None and did not in restrict:
+        raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的统计")
+    stats = workflow.compute_stats(conn, as_of_date, did, tid, restrict_dept_ids=restrict)
+    depts_all = workflow.dept_options(conn)
+    dept_choices = [d for d in depts_all if restrict is None or d["dept_id"] in restrict]
+    types = [t for t in workflow.list_task_types(conn)]
+
+    def ledger_url(bucket: str, dept: int | None = None, typ: int | None = None) -> str:
+        params = {"bucket": bucket, "as_of": stats["as_of"]}
+        d_val = dept if dept is not None else did
+        t_val = typ if typ is not None else tid
+        if d_val:
+            params["dept_id"] = d_val
+        if t_val:
+            params["type_id"] = t_val
+        return "/ledger?" + urlencode(params)
+
+    def stats_url(dept: int | None = None, typ: int | None = None) -> str:
+        params = {"as_of": stats["as_of"]}
+        d_val = dept if dept is not None else did
+        t_val = typ if typ is not None else tid
+        if d_val:
+            params["dept_id"] = d_val
+        if t_val:
+            params["type_id"] = t_val
+        return "/stats?" + urlencode(params)
+
+    ctx = base_ctx(request, user, active="stats", banner_title="统计分析",
+                   banner_summary=workflow.stats_banner_summary(stats))
+    ctx.update({
+        "stats": stats, "t": stats["totals"], "dept_rows": stats["by_dept"], "type_rows": stats["by_type"],
+        "types": types, "dept_choices": dept_choices, "f_dept": did, "f_type": tid,
+        "f_as_of": stats["as_of"], "today_iso": today_bj().isoformat(),
+        "ledger_url": ledger_url, "stats_url": stats_url,
+        "scope_note": "全公司" if restrict is None else "本人负责部门",
+    })
+    return render(request, "stats.html", ctx)
+
+
+def _config_users(conn) -> list[dict]:
+    dept_names = {r["dept_id"]: r["name"] for r in conn.execute("SELECT dept_id, name FROM departments").fetchall()}
+    out = []
+    rows = conn.execute(
+        """SELECT u.* FROM users u ORDER BY
+           (SELECT MIN(d.sort) FROM memberships m JOIN departments d ON d.dept_id = m.dept_id WHERE m.userid = u.userid),
+           u.userid"""
+    ).fetchall()
+    for u in rows:
+        mems = conn.execute(
+            """SELECT m.dept_id, m.is_leader FROM memberships m JOIN departments d ON d.dept_id = m.dept_id
+               WHERE m.userid = ? ORDER BY m.is_leader DESC, d.sort""", (u["userid"],)
+        ).fetchall()
+        roles = conn.execute("SELECT role, scope_dept_id FROM roles WHERE userid = ? ORDER BY role, scope_dept_id",
+                             (u["userid"],)).fetchall()
+        out.append({
+            "userid": u["userid"], "name": u["name"], "position": u["position"], "active": bool(u["active"]),
+            "depts": [{"dept_id": m["dept_id"], "name": dept_names.get(m["dept_id"], ""), "is_leader": bool(m["is_leader"])} for m in mems],
+            "roles": [{"role": r["role"], "scope_dept_id": r["scope_dept_id"],
+                       "scope_name": dept_names.get(r["scope_dept_id"], "") if r["role"] == "reviewer" else None}
+                      for r in roles],
+        })
+    return out
+
+
+def _config_notifications(conn, limit: int = 60) -> list[dict]:
+    rows = conn.execute(
+        """SELECT n.*, u.name AS recipient_name, t.code AS task_code, t.title AS task_title
+           FROM notifications n LEFT JOIN users u ON u.userid = n.recipient_id
+           LEFT JOIN tasks t ON t.id = n.task_id ORDER BY n.id DESC LIMIT ?""", (limit,)
+    ).fetchall()
+    out = []
+    for r in rows:
+        n = dict(r)
+        n["kind_label"] = workflow.NOTIFY_KIND_LABELS.get(n["kind"], n["kind"])
+        n["status_label"] = workflow.NOTIFY_STATUS_LABELS.get(n["status"], n["status"])
+        n["created_text"] = n["created_at"][5:16].replace("T", " ")
+        n["sent_text"] = n["sent_at"][5:16].replace("T", " ") if n.get("sent_at") else ""
+        n["excerpt"] = (n["content"] or "").splitlines()[1] if len((n["content"] or "").splitlines()) > 1 else (n["content"] or "")
+        out.append(n)
+    return out
+
+
+def _config_transfers(conn, user: dict) -> list[dict]:
+    rows = conn.execute(
+        workflow._TASK_SELECT +
+        " WHERE t.stage != 'closed' AND ((t.assignee_id IS NOT NULL AND au.active = 0) OR ru.active = 0) ORDER BY t.due_on, t.id"
+    ).fetchall()
+    tasks = [dict(r) for r in rows]
+    ids = [t["id"] for t in tasks]
+    helpers = workflow._helpers_map(conn, ids)
+    last_events = workflow._last_events_map(conn, ids)
+    out = []
+    today = today_bj()
+    for t in tasks:
+        d = workflow.decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today)
+        d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
+        d["reviewer_inactive"] = not bool(t["reviewer_active"])
+        d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["assignee_id"]] if d["assignee_inactive"] else []
+        out.append(d)
+    return out
+
+
+@app.get("/admin/config", response_class=HTMLResponse)
+def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "types"):
+    user = page_user(request, conn)
+    if not user["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可访问配置")
+    tab = tab if tab in ("types", "roles", "notifications") else "types"
+    depts = workflow.dept_options(conn)
+    reviewers = workflow.dept_reviewer_map(conn)
+    dept_overview = []
+    for d in depts:
+        leaders = [m for m in workflow.dept_members(conn, d["dept_id"]) if m["is_leader"]]
+        rv = reviewers.get(d["dept_id"])
+        dept_overview.append({
+            "dept_id": d["dept_id"], "name": d["name"],
+            "leaders": [m["name"] for m in leaders],
+            "designated": workflow.resolve_reviewer(conn, d["dept_id"]) if len(leaders) != 1 else None,
+            "effective": rv, "effective_source": ("负责人" if rv and rv["source"] == "leader" else ("指定审核人" if rv else "")) if rv else "",
+            "ok": bool(rv),
+        })
+    ctx = base_ctx(request, user, active="config", banner_title="配置",
+                   banner_summary="事项类型与提醒规则、角色权限、审核人指定、转交清单与消息通知")
+    ctx.update({
+        "tab": tab,
+        "types": workflow.list_task_types(conn),
+        "users": _config_users(conn),
+        "depts": depts,
+        "dept_overview": dept_overview,
+        "transfers": _config_transfers(conn, user),
+        "notifications": _config_notifications(conn),
+        "dev_mode": config.DEV_MODE,
+    })
+    return render(request, "admin_config.html", ctx)
+
+
+# ---------------------------------------------------------------------------
+# API：/api/v1
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v1/me")
+def api_me(request: Request, conn=Depends(get_conn)):
+    user = api_user(request, conn)
+    return {
+        "userid": user["userid"], "name": user["name"], "position": user["position"],
+        "roles": user["roles"], "dept_ids": user["dept_ids"], "dept_id": user["dept_id"],
+        "dept_name": user["dept_name"], "display": user["display"],
+        "leader_dept_ids": user["leader_dept_ids"], "reviewer_dept_ids": user["reviewer_dept_ids"],
+        "managed_dept_ids": user["managed_dept_ids"], "is_admin": user["is_admin"], "is_exec": user["is_exec"],
+    }
+
+
+@app.post("/api/v1/files")
+async def api_upload_file(request: Request, conn=Depends(get_conn),
+                          file: UploadFile = File(...), purpose: str = Form(...),
+                          task_id: str = Form(None)):
+    user = api_user(request, conn)
+    content = await file.read()
+    res = workflow.create_file(
+        conn, user["userid"], file.filename or "未命名文件", content, purpose.strip(),
+        task_id=task_id, content_type=file.content_type or "",
+    )
+    return JSONResponse(res, status_code=201)
+
+
+@app.get("/api/v1/files/{file_id}")
+def api_download_file(request: Request, file_id: int, conn=Depends(get_conn)):
+    user = api_user(request, conn)
+    f = workflow.get_file_for_user(conn, user, file_id)
+    return FileResponse(
+        path=f["path"], filename=f["name"],
+        media_type=f["content_type"] or "application/octet-stream",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"},
+    )
+
+
+@app.post("/api/v1/minutes/extract")
+def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    if not user["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可提取会议纪要")
+    try:
+        file_id = int(payload.get("file_id"))
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "请提供 file_id")
+    f = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+    if not f or f["purpose"] != "minutes":
+        raise AppError(404, "FILE_NOT_FOUND", "纪要文件不存在")
+    path = db.stored_file_path(f["storage_key"])
+    if not path:
+        raise AppError(404, "FILE_NOT_FOUND", "文件已丢失")
+    content = path.read_bytes()
+    try:
+        candidates = minutes.extract_candidates(conn, f["name"], content)
+    except minutes.ExtractError as exc:
+        raise AppError(422, "EXTRACT_FAILED", str(exc))
+    note = "本地规则提取（演示版），结果需人工核对；正式版将对接纪要解析服务。"
+    if not candidates:
+        note = "未识别到明确的待办事项，请手工录入。"
+    return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note}
+
+
+@app.post("/api/v1/tasks")
+def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    res = workflow.create_task(conn, user["userid"], payload)
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return JSONResponse(res, status_code=201)
+
+
+@app.get("/api/v1/tasks")
+def api_list_tasks(request: Request, conn=Depends(get_conn), mine: int = 0, stage: str | None = None,
+                   dept_id: int | None = None, type_id: int | None = None, bucket: str | None = None,
+                   as_of: str | None = None, q: str | None = None, page: int = 1, page_size: int = 20):
+    user = api_user(request, conn)
+    if as_of:
+        try:
+            date.fromisoformat(as_of[:10])
+        except ValueError:
+            raise AppError(422, "VALIDATION_ERROR", "as_of 日期格式应为 YYYY-MM-DD")
+    return workflow.list_tasks(conn, user, mine=bool(mine), stage=stage or None, dept_id=dept_id,
+                               type_id=type_id, bucket=bucket or None, as_of=as_of or None, q=q,
+                               page=page, page_size=page_size)
+
+
+@app.get("/api/v1/tasks/{task_id}")
+def api_task_detail(request: Request, task_id: int, conn=Depends(get_conn)):
+    user = api_user(request, conn)
+    return workflow.get_task_detail(conn, user, task_id)
+
+
+@app.post("/api/v1/tasks/{task_id}/actions")
+def api_task_action(request: Request, task_id: int, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    action = payload.get("action")
+    if not isinstance(action, str) or not action:
+        raise AppError(422, "VALIDATION_ERROR", "缺少 action")
+    version = payload.get("version")
+    res = workflow.apply_action(
+        conn, task_id, user["userid"], action=action, version=version,
+        note=payload.get("note"), assignee_id=payload.get("assignee_id"),
+        file_ids=payload.get("file_ids"),
+    )
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return res
+
+
+@app.get("/api/v1/stats")
+def api_stats(request: Request, conn=Depends(get_conn), as_of: str | None = None,
+              dept_id: int | None = None, type_id: int | None = None):
+    user = api_user(request, conn)
+    if not (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]):
+        raise AppError(403, "FORBIDDEN", "你没有权限查看统计分析")
+    restrict = workflow.stats_scope_depts(conn, user)
+    if restrict is not None and dept_id is not None and dept_id not in restrict:
+        raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的统计")
+    as_of_date = None
+    if as_of:
+        try:
+            as_of_date = date.fromisoformat(as_of[:10])
+        except ValueError:
+            raise AppError(422, "VALIDATION_ERROR", "as_of 日期格式应为 YYYY-MM-DD")
+    return workflow.compute_stats(conn, as_of_date, dept_id, type_id, restrict_dept_ids=restrict)
+
+
+@app.get("/api/v1/task-types")
+def api_list_task_types(request: Request, conn=Depends(get_conn)):
+    api_user(request, conn)
+    return {"items": workflow.list_task_types(conn)}
+
+
+@app.post("/api/v1/task-types")
+def api_create_task_type(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    res = workflow.create_task_type(conn, user["userid"], payload)
+    return JSONResponse(res, status_code=201)
+
+
+@app.put("/api/v1/task-types/{type_id}")
+def api_update_task_type(request: Request, type_id: int, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    return workflow.update_task_type(conn, user["userid"], type_id, payload)
+
+
+@app.put("/api/v1/roles/{userid}")
+def api_set_roles(request: Request, userid: str, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    return workflow.set_user_roles(conn, user["userid"], userid, payload)
+
+
+@app.get("/api/v1/org")
+def api_org(request: Request, conn=Depends(get_conn), dept_id: int | None = None, q: str | None = None):
+    api_user(request, conn)
+    return workflow.org_search(conn, dept_id, q)
+
+
+@app.post("/api/v1/jobs/reminders")
+def api_jobs_reminders(request: Request, conn=Depends(get_conn)):
+    user = api_user(request, conn)
+    if not user["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可触发提醒任务")
+    return jobs.run_reminders()
+
+
+@app.get("/api/v1/notifications")
+def api_notifications(request: Request, conn=Depends(get_conn), limit: int = 50):
+    user = api_user(request, conn)
+    if not user["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可查看消息通知")
+    limit = max(1, min(200, limit))
+    return {"items": _config_notifications(conn, limit)}

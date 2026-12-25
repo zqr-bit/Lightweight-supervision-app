@@ -1,0 +1,387 @@
+{% extends "base.html" %}
+{% block title %}新建督办事项{% endblock %}
+{% block content %}
+<ol class="steps" id="steps" aria-label="建单步骤">
+  <li class="step is-active" data-step="1"><span class="step-no">1</span>上传纪要并提取</li>
+  <li class="step" data-step="2"><span class="step-no">2</span>核对并补全事项信息</li>
+  <li class="step" data-step="3"><span class="step-no">3</span>确认派发</li>
+</ol>
+
+<section class="panel" id="uploadPanel">
+  <div class="panel-head">
+    <h2 class="panel-title">上传会议纪要</h2>
+    <span class="panel-hint">支持 {{ allowed_exts }} · 单个文件不超过 {{ max_mb }} MB</span>
+  </div>
+  <div class="panel-body">
+    <div class="upload-row">
+      <input class="input file-input" type="file" id="minutesFile" accept=".pdf,.docx,.txt,.md" aria-label="选择纪要文件">
+      <button type="button" class="btn btn-primary" id="extractBtn">上传并提取</button>
+    </div>
+    <div class="inline-info" id="extractStatus" hidden></div>
+    <div class="inline-error" id="extractError" hidden role="alert"></div>
+    <div class="sample-row">
+      <span class="sample-label">没有现成文件？使用示例纪要：</span>
+      {% for s in samples %}
+      <button type="button" class="btn btn-outline btn-sm sample-btn" data-sample-index="{{ loop.index0 }}">{{ s.name }}</button>
+      {% endfor %}
+      <button type="button" class="btn btn-ghost btn-sm" id="skipUploadBtn">跳过上传，手工录入</button>
+    </div>
+    <p class="form-hint">上传后将由本地规则（演示版，待对接纪要解析服务）提取待办事项候选，提取结果需人工核对；纪要文件会保留为事项来源。</p>
+  </div>
+</section>
+
+<section class="panel" id="extractPanel" hidden>
+  <div class="panel-head">
+    <h2 class="panel-title">提取结果</h2>
+    <span class="panel-hint" id="extractNote"></span>
+  </div>
+  <div class="panel-body">
+    <div id="candidateList" class="candidate-list"></div>
+    <p class="form-hint" id="candidateEmptyHint" hidden>可直接在下方向手工表单填写事项信息。</p>
+  </div>
+</section>
+
+<section class="panel" id="taskFormPanel">
+  <div class="panel-head">
+    <h2 class="panel-title">事项信息</h2>
+    <span class="panel-hint">带 * 为必填项</span>
+  </div>
+  <div class="panel-body">
+    <div class="inline-success" id="applyTip" hidden></div>
+    <div class="inline-error" id="formError" hidden role="alert"></div>
+    <form id="taskForm" novalidate>
+      <div class="form-grid">
+        <label class="field field-full">
+          <span>事项标题 *</span>
+          <input class="input" type="text" id="fTitle" name="title" maxlength="120" placeholder="如：完成 12 月电力营销结算单核对" required>
+        </label>
+        <label class="field">
+          <span>事项类型 *</span>
+          <select class="select" id="fType" name="type_id" required>
+            <option value="">请选择类型</option>
+            {% for t in types %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>来源 / 依据 *</span>
+          <input class="input" type="text" id="fSource" name="source" maxlength="200" placeholder="如：2026 年第 9 期月度经营分析会纪要" required>
+        </label>
+        <label class="field">
+          <span>事项产生时间 *</span>
+          <input class="input" type="date" id="fOccurred" name="occurred_on" value="{{ today_iso }}" required>
+        </label>
+        <label class="field">
+          <span>截止日期 *</span>
+          <input class="input" type="date" id="fDue" name="due_on" value="{{ default_due }}" required>
+        </label>
+        <label class="field">
+          <span>主办部门 *</span>
+          <select class="select" id="fOwner" name="owner_dept_id" required>
+            <option value="">请选择主办部门</option>
+            {% for d in depts %}<option value="{{ d.dept_id }}">{{ d.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <div class="field">
+          <span>协办部门（可多选）</span>
+          <div class="chip-group" id="helperChips">
+            {% for d in depts %}
+            <label class="chip"><input type="checkbox" name="helper_dept_id" value="{{ d.dept_id }}"><span>{{ d.name }}</span></label>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="field field-full">
+          <div class="reviewer-hint" id="reviewerHint">选择主办部门后显示审核人。</div>
+        </div>
+        <label class="field field-full">
+          <span>事项描述</span>
+          <textarea class="textarea" id="fDescription" name="description" rows="4" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea>
+        </label>
+      </div>
+
+      <div class="source-file-bar" id="sourceFileBar" hidden>
+        <span>来源纪要：</span><span id="sourceFileName" class="file-chip"></span>
+        <button type="button" class="btn btn-ghost btn-sm" id="removeSourceFile">移除</button>
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary btn-lg" id="submitBtn">确认派发</button>
+        <a class="btn btn-outline btn-lg" href="/">取消</a>
+      </div>
+    </form>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var samples = {{ samples|tojson }};
+  var reviewerMap = {{ reviewer_json|tojson }};
+  var maxMb = {{ max_mb }};
+  var allowedExts = ['pdf', 'docx', 'txt', 'md'];
+
+  var sourceFileId = null;
+  var candidates = [];
+  var reviewerOk = true;
+  var busy = false;
+
+  var el = function (id) { return document.getElementById(id); };
+  var fileInput = el('minutesFile'), extractBtn = el('extractBtn');
+  var extractStatus = el('extractStatus'), extractError = el('extractError');
+  var extractPanel = el('extractPanel'), extractNote = el('extractNote');
+  var candidateList = el('candidateList'), candidateEmptyHint = el('candidateEmptyHint');
+  var formError = el('formError'), applyTip = el('applyTip');
+  var sourceFileBar = el('sourceFileBar'), sourceFileName = el('sourceFileName');
+  var reviewerHint = el('reviewerHint'), submitBtn = el('submitBtn');
+  var taskForm = el('taskForm'), taskFormPanel = el('taskFormPanel');
+
+  function setStep(n) {
+    Array.prototype.forEach.call(document.querySelectorAll('#steps .step'), function (li) {
+      var s = Number(li.getAttribute('data-step'));
+      li.classList.toggle('is-done', s < n);
+      li.classList.toggle('is-active', s === n);
+    });
+  }
+
+  function showStatus(text) {
+    extractStatus.textContent = text;
+    extractStatus.hidden = !text;
+  }
+
+  function setBusy(flag, text) {
+    busy = flag;
+    DB.setBusy(extractBtn, flag, text || '处理中…');
+  }
+
+  function setSourceFile(res) {
+    sourceFileId = res ? res.file_id : null;
+    if (res) {
+      sourceFileName.textContent = res.name || ('纪要文件 #' + res.file_id);
+      sourceFileBar.hidden = false;
+    } else {
+      sourceFileName.textContent = '';
+      sourceFileBar.hidden = true;
+    }
+  }
+
+  function escapeHtml(s) {
+    return DB.escapeHtml(s == null ? '' : String(s));
+  }
+
+  function confidenceLabel(c) {
+    return c === 'high' ? '高置信' : (c === 'medium' ? '中置信' : '低置信');
+  }
+
+  function renderCandidates(res) {
+    candidates = res.candidates || [];
+    extractPanel.hidden = false;
+    extractNote.textContent = res.note || '';
+    candidateList.innerHTML = '';
+    candidateEmptyHint.hidden = candidates.length > 0;
+    candidates.forEach(function (c, idx) {
+      var tags = [];
+      if (c.suggested_type_name) tags.push('<span class="tag">建议类型：' + escapeHtml(c.suggested_type_name) + '</span>');
+      if (c.suggested_due_on) tags.push('<span class="tag">建议截止：' + escapeHtml(c.suggested_due_on) + '</span>');
+      if (c.owner_dept_name) tags.push('<span class="tag">主办：' + escapeHtml(c.owner_dept_name) + '</span>');
+      if (c.helper_dept_names && c.helper_dept_names.length) tags.push('<span class="tag">协办：' + escapeHtml(c.helper_dept_names.join('、')) + '</span>');
+      if (c.occurred_on) tags.push('<span class="tag">产生时间：' + escapeHtml(c.occurred_on) + '</span>');
+      var card = document.createElement('article');
+      card.className = 'candidate-card conf-' + (c.confidence || 'low');
+      card.innerHTML =
+        '<div class="candidate-head">' +
+          '<h3 class="candidate-title">' + escapeHtml(c.title || '未命名候选') + '</h3>' +
+          '<span class="confidence">置信度：' + confidenceLabel(c.confidence) + '</span>' +
+        '</div>' +
+        '<p class="candidate-desc">' + escapeHtml(c.description || '') + '</p>' +
+        '<div class="candidate-tags">' + tags.join('') + '</div>' +
+        '<div class="candidate-foot">' +
+          '<span class="candidate-excerpt">' + escapeHtml(c.source_excerpt || '') + '</span>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-use="' + idx + '">采用此条</button>' +
+        '</div>';
+      candidateList.appendChild(card);
+    });
+    if (candidates.length) setStep(2);
+    else { candidateEmptyHint.hidden = false; setStep(2); }
+  }
+
+  async function runExtract(file) {
+    if (busy) return;
+    DB.clearError(extractError);
+    applyTip.hidden = true;
+    var ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (allowedExts.indexOf(ext) < 0) {
+      DB.showError(extractError, '仅支持上传 ' + allowedExts.join(' / ') + ' 格式的纪要文件');
+      return;
+    }
+    if (file.size > maxMb * 1024 * 1024) {
+      DB.showError(extractError, '文件超过 ' + maxMb + ' MB 上限，请压缩后重试');
+      return;
+    }
+    setBusy(true, '正在上传并提取…');
+    showStatus('正在上传纪要文件…');
+    try {
+      var fd = new FormData();
+      fd.append('file', file);
+      fd.append('purpose', 'minutes');
+      var up = await DB.form('POST', '/api/v1/files', fd);
+      setSourceFile(up);
+      showStatus('正在提取待办事项…');
+      var res = await DB.api('POST', '/api/v1/minutes/extract', { file_id: up.file_id });
+      renderCandidates(res);
+      showStatus('');
+      setBusy(false);
+    } catch (e) {
+      setBusy(false);
+      showStatus('');
+      if (e.code === 'EXTRACT_FAILED') {
+        DB.showError(extractError, (e.message || '纪要提取失败') + '。纪要文件已保留，可直接在下方手工录入。');
+        setStep(2);
+        taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        DB.showError(extractError, e.message || '上传或提取失败，请重试');
+      }
+    }
+  }
+
+  function updateReviewerHint() {
+    var deptId = el('fOwner').value;
+    reviewerHint.classList.remove('is-ok', 'is-warn');
+    if (!deptId) {
+      reviewerOk = false;
+      reviewerHint.textContent = '选择主办部门后显示审核人。';
+      return;
+    }
+    var rv = reviewerMap[deptId];
+    if (rv) {
+      reviewerOk = true;
+      reviewerHint.classList.add('is-ok');
+      reviewerHint.textContent = '审核人：' + rv.name + '（' + rv.source_label + '）。派发后将通知主办部门审核人指定经办人。';
+    } else {
+      reviewerOk = false;
+      reviewerHint.classList.add('is-warn');
+      reviewerHint.textContent = '该部门暂无有效审核人（负责人缺失或不唯一，且未指定审核人），请先到“配置”中指定审核人后再派发。';
+    }
+  }
+
+  function checkHelpers() {
+    var owner = el('fOwner').value;
+    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input'), function (cb) {
+      if (owner && cb.value === owner) cb.checked = false;
+    });
+  }
+
+  function applyCandidate(idx) {
+    var c = candidates[idx];
+    if (!c) return;
+    DB.clearError(formError);
+    el('fTitle').value = c.title || '';
+    el('fDescription').value = c.description || '';
+    // 来源优先使用已上传纪要文件名（去掉扩展名）
+    var src = sourceFileName.textContent ? sourceFileName.textContent.replace(/\.[A-Za-z0-9]+$/, '') : '';
+    if (!src) src = el('fSource').value;
+    el('fSource').value = src;
+    if (c.occurred_on) el('fOccurred').value = c.occurred_on;
+    if (c.suggested_due_on) el('fDue').value = c.suggested_due_on;
+    if (c.suggested_type_id) {
+      var typeSel = el('fType');
+      if (Array.prototype.some.call(typeSel.options, function (o) { return o.value === String(c.suggested_type_id); })) {
+        typeSel.value = String(c.suggested_type_id);
+      }
+    }
+    if (c.owner_dept_id) el('fOwner').value = String(c.owner_dept_id);
+    var helpers = (c.helper_dept_ids || []).map(String);
+    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input'), function (cb) {
+      cb.checked = (helpers.indexOf(cb.value) >= 0) && cb.value !== el('fOwner').value;
+    });
+    updateReviewerHint();
+    setStep(2);
+    applyTip.textContent = '已填入候选：' + (c.title || '') + '。请核对来源、类型、主协办部门与期限后，点击“确认派发”。';
+    applyTip.hidden = false;
+    taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  async function submitTask() {
+    if (busy) return;
+    DB.clearError(formError);
+    var title = el('fTitle').value.trim();
+    var typeId = el('fType').value;
+    var source = el('fSource').value.trim();
+    var occurred = el('fOccurred').value;
+    var due = el('fDue').value;
+    var owner = el('fOwner').value;
+    var desc = el('fDescription').value.trim();
+    if (!title) { DB.showError(formError, '请填写事项标题'); el('fTitle').focus(); return; }
+    if (!typeId) { DB.showError(formError, '请选择事项类型'); el('fType').focus(); return; }
+    if (!source) { DB.showError(formError, '请填写来源 / 依据'); el('fSource').focus(); return; }
+    if (!occurred) { DB.showError(formError, '请选择事项产生时间'); el('fOccurred').focus(); return; }
+    if (!due) { DB.showError(formError, '请选择截止日期'); el('fDue').focus(); return; }
+    if (due < occurred) { DB.showError(formError, '截止日期不能早于事项产生时间'); el('fDue').focus(); return; }
+    if (!owner) { DB.showError(formError, '请选择主办部门'); el('fOwner').focus(); return; }
+    updateReviewerHint();
+    if (!reviewerOk) { DB.showError(formError, '该主办部门暂无有效审核人，请先在“配置”中指定审核人后再派发'); return; }
+    var helpers = [];
+    Array.prototype.forEach.call(document.querySelectorAll('#helperChips input:checked'), function (cb) {
+      if (cb.value !== owner) helpers.push(Number(cb.value));
+    });
+    var payload = {
+      title: title, description: desc, source: source, occurred_on: occurred, due_on: due,
+      type_id: Number(typeId), owner_dept_id: Number(owner), helper_dept_ids: helpers,
+      source_file_id: sourceFileId
+    };
+    busy = true;
+    DB.setBusy(submitBtn, true, '正在派发…');
+    try {
+      var res = await DB.api('POST', '/api/v1/tasks', payload);
+      DB.go('/tasks/' + res.id, '已建单 ' + res.code + ' 并派发至主办部门，审核人：' + res.reviewer_name);
+    } catch (e) {
+      busy = false;
+      DB.setBusy(submitBtn, false);
+      DB.showError(formError, e.message || '建单失败，请稍后重试');
+    }
+  }
+
+  extractBtn.addEventListener('click', function () {
+    var f = fileInput.files && fileInput.files[0];
+    if (!f) { DB.showError(extractError, '请先选择纪要文件，或点击下方示例纪要 / 手工录入'); return; }
+    runExtract(f);
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('.sample-btn'), function (btn) {
+    btn.addEventListener('click', function () {
+      var s = samples[Number(btn.getAttribute('data-sample-index'))];
+      if (!s) return;
+      var file = new File([s.content], s.name, { type: 'text/plain' });
+      runExtract(file);
+    });
+  });
+
+  el('skipUploadBtn').addEventListener('click', function () {
+    setStep(2);
+    taskFormPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    el('fTitle').focus();
+  });
+
+  candidateList.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('[data-use]');
+    if (!btn) return;
+    applyCandidate(Number(btn.getAttribute('data-use')));
+  });
+
+  el('removeSourceFile').addEventListener('click', function () {
+    setSourceFile(null);
+  });
+
+  el('fOwner').addEventListener('change', function () {
+    checkHelpers();
+    updateReviewerHint();
+  });
+
+  taskForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    submitTask();
+  });
+
+  updateReviewerHint();
+})();
+</script>
+{% endblock %}

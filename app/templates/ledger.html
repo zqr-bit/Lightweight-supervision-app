@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}督办台账{% endblock %}
+{% block container_class %} container-wide{% endblock %}
+{% block content %}
+<form class="filter-bar ledger-filter" method="get" action="/ledger">
+  <div class="filter-fields">
+    <label class="filter-field filter-search">
+      <span>关键字</span>
+      <input class="input" type="search" name="q" value="{{ f_q }}" placeholder="标题 / 编号 / 来源">
+    </label>
+    <label class="filter-field">
+      <span>类型</span>
+      <select class="select" name="type_id">
+        <option value="">全部类型</option>
+        {% for t in types %}<option value="{{ t.id }}"{{ ' selected' if f_type == t.id }}>{{ t.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="filter-field">
+      <span>主办部门</span>
+      <select class="select" name="dept_id">
+        <option value="">全部部门</option>
+        {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if f_dept == d.dept_id }}>{{ d.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="filter-field">
+      <span>统计口径</span>
+      <select class="select" name="bucket">
+        <option value="">全部事项</option>
+        {% for key, label in bucket_options.items() %}<option value="{{ key }}"{{ ' selected' if f_bucket == key }}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="filter-field filter-date">
+      <span>统计日</span>
+      <input class="input" type="date" name="as_of" value="{{ f_as_of or today_iso }}">
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">查询</button>
+      <a class="btn btn-outline" href="/ledger">重置</a>
+    </div>
+  </div>
+</form>
+
+{% if f_bucket %}
+<div class="bucket-strip">
+  当前清单：<strong>{{ bucket_label }}</strong> · 统计日 {{ f_as_of }}
+  <a class="text-link" href="{{ clear_bucket_url }}">清除口径</a>
+</div>
+{% endif %}
+
+<section class="panel">
+  {% if items %}
+  <div class="table-wrap">
+    <table class="data-table responsive">
+      <thead>
+        <tr>
+          <th>事项</th>
+          <th>类型</th>
+          <th>主办 / 协办</th>
+          <th>经办人</th>
+          <th>截止日期</th>
+          <th>期限状态</th>
+          <th>流程阶段</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for it in items %}
+        <tr>
+          <td data-label="事项">
+            <a class="cell-title" href="/tasks/{{ it.id }}">{{ it.title }}</a>
+            <div class="cell-sub">{{ it.code }}{% if it.source %} · {{ it.source }}{% endif %}</div>
+          </td>
+          <td data-label="类型">{{ it.type_name }}</td>
+          <td data-label="主办 / 协办">
+            {{ it.owner_dept_name }}
+            {% if it.helper_names %}<div class="cell-sub">协办：{{ it.helper_names }}</div>{% endif %}
+          </td>
+          <td data-label="经办人">{{ it.assignee_name or '待指定' }}</td>
+          <td data-label="截止日期">
+            {{ it.due_on }}
+            {% if it.closed_date %}<div class="cell-sub">销号 {{ it.closed_date }}</div>{% endif %}
+          </td>
+          <td data-label="期限状态"><span class="due-state {{ it.deadline_class }}">{{ it.deadline_text }}</span></td>
+          <td data-label="流程阶段"><span class="stage-tag stage-{{ it.stage }}">{{ it.stage_label }}</span></td>
+          <td data-label="操作" class="cell-action">
+            <a class="btn btn-sm {{ 'btn-primary' if it.my_action.primary else 'btn-outline' }}" href="{{ it.my_action.href }}">{{ it.my_action.label }}</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <span class="pager-info">第 {{ page }} / {{ total_pages }} 页 · 共 {{ total }} 项</span>
+    <div class="pager-links">
+      {% if has_prev %}<a class="btn btn-outline btn-sm" href="{{ prev_url }}">上一页</a>{% else %}<span class="btn btn-outline btn-sm is-disabled" aria-disabled="true">上一页</span>{% endif %}
+      {% if has_next %}<a class="btn btn-outline btn-sm" href="{{ next_url }}">下一页</a>{% else %}<span class="btn btn-outline btn-sm is-disabled" aria-disabled="true">下一页</span>{% endif %}
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">
+    <p class="empty-title">没有符合条件的事项</p>
+    <p class="empty-sub">可以尝试放宽筛选条件，或<a class="text-link" href="/ledger">查看全部事项</a>。</p>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

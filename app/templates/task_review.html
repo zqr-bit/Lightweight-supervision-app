@@ -1,0 +1,190 @@
+{% extends "base.html" %}
+{% block title %}{{ cfg.title }} · {{ task.title }}{% endblock %}
+{% block content %}
+<ol class="steps steps-compact" aria-label="办理进度">
+  {% for s in steps %}
+  <li class="step is-{{ s.state }}"><span class="step-no">{{ loop.index }}</span>{{ s.label }}</li>
+  {% endfor %}
+</ol>
+
+<div class="review-grid">
+  <div class="review-main">
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">{{ task.title }}</h2>
+        <span class="due-state {{ task.deadline_class }}">{{ task.deadline_text }}</span>
+      </div>
+      <div class="panel-body">
+        <dl class="meta-list meta-list-inline">
+          <div><dt>编号</dt><dd>{{ task.code }}</dd></div>
+          <div><dt>主办部门</dt><dd>{{ task.owner_dept_name }}</dd></div>
+          <div><dt>协办部门</dt><dd>{{ task.helper_names or '—' }}</dd></div>
+          <div><dt>经办人</dt><dd>{{ task.assignee_name or '—' }}</dd></div>
+          <div><dt>截止日期</dt><dd>{{ task.due_on }}</dd></div>
+          <div><dt>审核人</dt><dd>{{ reviewer_display }}</dd></div>
+        </dl>
+        {% if task.description %}
+        <div class="desc-block">
+          <h3 class="desc-title">事项描述</h3>
+          <p class="desc-text">{{ task.description }}</p>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">{{ '进度说明' if stage == 'progress_review' else '完成说明与证明附件' }}</h2>
+        {% if submit_event %}<span class="panel-hint">{{ submit_event.actor_name }} · {{ submit_event.date_text }}</span>{% endif %}
+      </div>
+      <div class="panel-body">
+        {% if submit_event %}
+        <div class="submit-block">
+          <p class="submit-note">{{ submit_event.note }}</p>
+          <div class="submit-meta">{{ submit_event.actor_name }} 提交于 {{ submit_event.date_text }}</div>
+        </div>
+        {% else %}
+        <p class="side-empty">未找到本次提交记录。</p>
+        {% endif %}
+
+        {% if stage == 'progress_review' %}
+        <p class="form-hint">日常进度填报，无需证明附件；确认后事项回到推进中。</p>
+        {% elif submit_event and submit_event.files %}
+        <div class="proof-block">
+          <h3 class="desc-title">证明附件（{{ submit_event.files|length }} 份）</h3>
+          <ul class="proof-view-list">
+            {% for f in submit_event.files %}
+            <li>
+              <a class="file-chip" href="/api/v1/files/{{ f.file_id }}" target="_blank" rel="noopener">{{ f.name }}</a>
+              <span class="proof-view-hint">点击下载</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% else %}
+        <div class="inline-warn">未找到本次提交的证明附件，请退回要求补充。</div>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">审核动作</h2>
+        <span class="panel-hint">{{ stage|replace('progress_review', '待确认进度')|replace('dept_review', '待部门审核')|replace('final_review', '待战略经营部复核') }}</span>
+      </div>
+      <div class="panel-body">
+        <p class="action-lead">{{ cfg.lead }}{% if stage == 'dept_review' %}通过后交战略经营部复核。{% elif stage == 'final_review' %}复核通过后正式销号并停止提醒。{% else %}进度不属实或需补充的，请退回。{% endif %}</p>
+        <div class="inline-error" id="reviewError" hidden role="alert"></div>
+
+        <label class="field">
+          <span>审核意见（选填）</span>
+          <textarea class="textarea" id="reviewNote" rows="3" maxlength="1000" placeholder="选填，将随通知发给经办人"></textarea>
+        </label>
+
+        <div class="action-buttons">
+          <button type="button" class="btn btn-primary btn-lg btn-block" id="approveBtn">{{ cfg.confirm_label }}</button>
+        </div>
+
+        <details class="reject-box" id="rejectBox">
+          <summary>退回给经办人补充</summary>
+          <label class="field">
+            <span>退回原因（必填）</span>
+            <textarea class="textarea" id="rejectNote" rows="3" maxlength="1000" placeholder="写明需要补充或修改的内容"></textarea>
+          </label>
+          <button type="button" class="btn btn-danger-outline btn-block" id="rejectBtn">确认退回</button>
+        </details>
+      </div>
+    </section>
+  </div>
+
+  <aside class="review-side">
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">历次办理记录</h2>
+        <span class="panel-hint">共 {{ events_desc|length }} 条</span>
+      </div>
+      <div class="panel-body">
+        <ol class="timeline timeline-compact">
+          {% for e in events_desc %}
+          <li class="tl-item tl-{{ e.action }}">
+            <span class="tl-date">{{ e.date_text }}</span>
+            <div class="tl-body">
+              <div class="tl-head">
+                <span class="tl-action">{{ e.action_label }}</span>
+                <span class="tl-meta">{{ e.actor_name }}{% if e.actor_position %} · {{ e.actor_position }}{% endif %}</span>
+              </div>
+              {% if e.note %}<p class="tl-note">{{ e.note }}</p>{% endif %}
+              {% if e.files %}
+              <div class="tl-files">
+                {% for f in e.files %}<a class="file-chip" href="/api/v1/files/{{ f.file_id }}" target="_blank" rel="noopener">{{ f.name }}</a>{% endfor %}
+              </div>
+              {% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ol>
+      </div>
+    </section>
+
+    {% if task.source_file %}
+    <section class="panel">
+      <div class="panel-head"><h2 class="panel-title">来源纪要</h2></div>
+      <div class="panel-body">
+        <a class="file-chip" href="/api/v1/files/{{ task.source_file.file_id }}" target="_blank" rel="noopener">{{ task.source_file.name }}</a>
+      </div>
+    </section>
+    {% endif %}
+
+    <div class="side-links">
+      <a class="text-link" href="/tasks/{{ task.id }}">查看事项详情 →</a>
+      <a class="text-link" href="/">← 返回我的待办</a>
+    </div>
+  </aside>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var taskId = {{ task.id }};
+  var version = {{ task.version }};
+  var action = {{ cfg.action|tojson }};
+  var confirmLabel = {{ cfg.confirm_label|tojson }};
+  var confirmDone = {{ cfg.confirm_done|tojson }};
+
+  var errEl = document.getElementById('reviewError');
+  var approveBtn = document.getElementById('approveBtn');
+  var rejectBtn = document.getElementById('rejectBtn');
+  var reviewNote = document.getElementById('reviewNote');
+  var rejectNote = document.getElementById('rejectNote');
+
+  async function submit(btn, payload, okMsg, question) {
+    DB.clearError(errEl);
+    if (question && !window.confirm(question)) return;
+    DB.setBusy(btn, true);
+    try {
+      await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', Object.assign({ version: version }, payload));
+      DB.go('/tasks/' + taskId, okMsg);
+    } catch (e) {
+      DB.setBusy(btn, false);
+      var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
+      DB.showError(errEl, (e.message || '操作失败') + extra);
+    }
+  }
+
+  approveBtn.addEventListener('click', function () {
+    submit(approveBtn, { action: action, note: reviewNote.value.trim() }, confirmDone, '确认“' + confirmLabel + '”？');
+  });
+
+  rejectBtn.addEventListener('click', function () {
+    var note = rejectNote.value.trim();
+    if (!note) {
+      DB.showError(errEl, '退回原因必填，请写明需要补充或修改的内容');
+      rejectNote.focus();
+      return;
+    }
+    submit(rejectBtn, { action: 'reject', note: note }, '已退回经办人补充材料', '确认退回给经办人补充材料？');
+  });
+})();
+</script>
+{% endblock %}

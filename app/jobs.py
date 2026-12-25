@@ -1,0 +1,341 @@
+"""定时任务入口（由系统计划任务每 5 分钟调用一次，避免多 Web 进程重复发消息）。
+
+    python -m app.jobs reminders [--now 2026-12-25T09:00:00+08:00]   # 生成到期/逾期提醒 + 发送待发消息
+    python -m app.jobs sync-org                                     # 同步企业微信通讯录（待联调）
+
+提醒规则（保存在 task_types.reminder_json）：
+    {"period":"weekly","weekday":1,"time":"09:00","lead_days":3,"overdue_every_days":1}
+    period 可选 weekly（weekday 1-7，周一为 1）/ monthly（day 1-28）/ interval（every_days）
+
+去重键（notifications.dedup_key）：
+    evt:{event_id}:{kind}:{recipient}                     流程动作触发的消息
+    rem:{task_id}:regular:{YYYYMMDDHHMM}:{recipient}      周期提醒（按计划时间）
+    rem:{task_id}:upcoming:{recipient}:{due_on}           临期预警（提前 lead_days 天）
+    rem:{task_id}:overdue:{recipient}:{slot_date}         逾期提醒（按 overdue_every_days 间隔）
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import sys
+from datetime import date, datetime, timedelta
+
+from . import config, db, wecom, workflow
+from .timeutil import TZ, at, now_bj, parse_iso, to_iso
+
+SYSTEM_ACTOR = "system"
+
+
+def _parse_now(text: str | None) -> datetime:
+    if not text:
+        return now_bj()
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    return dt.astimezone(TZ)
+
+
+# ---------------------------------------------------------------------------
+# 提醒计划
+# ---------------------------------------------------------------------------
+
+def _latest_slot(rule: dict, created_at: datetime, now: datetime) -> datetime | None:
+    """根据规则计算“不晚于 now 的最近一个计划提醒时刻”；尚未到首个计划时刻返回 None。"""
+    period = rule.get("period", "weekly")
+    t = rule.get("time", "09:00")
+    if period == "weekly":
+        try:
+            wd = min(7, max(1, int(rule.get("weekday", 1))))
+        except (TypeError, ValueError):
+            wd = 1
+        days_back = (now.date().isoweekday() - wd) % 7
+        slot_date = now.date() - timedelta(days=days_back)
+        slot = at(slot_date, t)
+        if slot > now:
+            slot = at(slot_date - timedelta(days=7), t)
+    elif period == "monthly":
+        try:
+            day = min(28, max(1, int(rule.get("day", 1))))
+        except (TypeError, ValueError):
+            day = 1
+
+        def _slot_of(y: int, m: int) -> datetime:
+            last = calendar.monthrange(y, m)[1]
+            return at(date(y, m, min(day, last)), t)
+
+        slot = _slot_of(now.year, now.month)
+        if slot > now:
+            y, m = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+            slot = _slot_of(y, m)
+    else:  # interval：以创建日为锚点，每 every_days 天提醒一次
+        try:
+            every = max(1, int(rule.get("every_days", 7)))
+        except (TypeError, ValueError):
+            every = 7
+        anchor = created_at.date()
+        delta_days = (now.date() - anchor).days
+        if delta_days < every:
+            return None
+        k = delta_days // every
+        slot = at(anchor + timedelta(days=k * every), t)
+        if slot > now:
+            k -= 1
+            if k < 1:
+                return None
+            slot = at(anchor + timedelta(days=k * every), t)
+    if slot < created_at:
+        return None
+    return slot
+
+
+def _regular_recipients(task: dict, admin_ids: list[str]) -> list[str]:
+    stage = task["stage"]
+    if stage == "pending_assign":
+        return [task["reviewer_id"]]
+    if stage == "working":
+        return workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
+    if stage in ("progress_review", "dept_review"):
+        return [task["reviewer_id"]]
+    if stage == "final_review":
+        return list(admin_ids)
+    return []
+
+
+def _regular_line(task: dict) -> str:
+    stage = task["stage"]
+    if stage == "pending_assign":
+        return "请尽快指定经办人，推进事项落实。"
+    if stage == "working":
+        return "请按期填报工作进展。"
+    if stage == "progress_review":
+        return "经办人已填报进度，待您确认，请及时处理。"
+    if stage == "dept_review":
+        return "经办人已提交闭环申请，待您审核，请及时处理。"
+    if stage == "final_review":
+        return "部门审核已通过，待战略经营部复核销号，请及时处理。"
+    return "请按期办理。"
+
+
+def _reminder_content(task: dict, line: str) -> str:
+    return (
+        f"【经营督办】{task['code']}《{task['title']}》\n"
+        f"{line}\n"
+        f"截止 {task['due_on']} · 主办：{task['owner_dept_name']}\n"
+        f"{config.BASE_URL}/tasks/{task['id']}"
+    )
+
+
+def generate_reminders(conn, now: datetime | None = None) -> dict:
+    """扫描未销号事项，按类型规则生成待发提醒（INSERT OR IGNORE 去重）。返回新增条数。"""
+    now = now or now_bj()
+    admin_ids = workflow.list_active_admins(conn)
+    rows = conn.execute(
+        workflow._TASK_SELECT + " WHERE t.stage != 'closed' ORDER BY t.id"
+    ).fetchall()
+    created = 0
+    with db.tx(conn):
+        for r in rows:
+            task = dict(r)
+            try:
+                rule = workflow.validate_reminder(workflow.reminder_rule(task))
+            except workflow.AppError:
+                rule = dict(workflow.DEFAULT_REMINDER)
+            created_dt = parse_iso(task["created_at"])
+            link = f"{config.BASE_URL}/tasks/{task['id']}"
+            tid = task["id"]
+
+            def add(recipient: str, kind: str, content: str, dedup_key: str) -> None:
+                nonlocal created
+                ok = workflow.enqueue_notification(
+                    conn, task_id=tid, recipient_id=recipient, kind=kind,
+                    content=content, link=link, dedup_key=dedup_key, now=now,
+                )
+                if ok:
+                    created += 1
+
+            # 1) 周期提醒（按类型规则）
+            slot = _latest_slot(rule, created_dt, now)
+            if slot is not None:
+                line = _regular_line(task)
+                content = _reminder_content(task, line)
+                for rid in _regular_recipients(task, admin_ids):
+                    add(rid, "remind_regular", content, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
+
+            # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
+            if task["stage"] == "pending_assign":
+                remind_to = [task["reviewer_id"]]
+            else:
+                remind_to = workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
+            due = date.fromisoformat(task["due_on"])
+            today = now.date()
+            t = rule.get("time", "09:00")
+            lead_days = int(rule.get("lead_days", 3) or 0)
+            every = max(1, int(rule.get("overdue_every_days", 1) or 1))
+
+            # 2) 临期预警：到期日前 lead_days 天的规则时刻发出一次
+            planned_date = due - timedelta(days=lead_days)
+            planned_dt = at(planned_date, t)
+            if planned_dt <= now and today <= due:
+                days_left = (due - today).days
+                when = "今天到期" if days_left == 0 else f"将于 {task['due_on']} 到期（剩余 {days_left} 天）"
+                content = _reminder_content(task, f"【临期预警】{when}，请抓紧办理。")
+                for rid in remind_to:
+                    add(rid, "remind_upcoming", content, f"rem:{tid}:upcoming:{rid}:{task['due_on']}")
+
+            # 3) 逾期提醒：逾期后每 overdue_every_days 天一次
+            elapsed = (today - due).days
+            if elapsed >= 1:
+                n = elapsed // every
+                slot_date = due + timedelta(days=n * every)
+                if at(slot_date, t) > now:
+                    n -= 1
+                    slot_date = due + timedelta(days=n * every)
+                if n >= 1 and now >= at(slot_date, t):
+                    content = _reminder_content(
+                        task, f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请尽快办理并申请闭环。"
+                    )
+                    for rid in remind_to:
+                        add(rid, "remind_overdue", content, f"rem:{tid}:overdue:{rid}:{slot_date.isoformat()}")
+    return {"planned": created, "scanned": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# 发送待发消息（含失败重试）
+# ---------------------------------------------------------------------------
+
+def _mock_send(conn, notification: dict, now: datetime) -> None:
+    """本地模拟发送：写入 data/message_log.jsonl（仅开发环境）。"""
+    u = conn.execute("SELECT name FROM users WHERE userid = ?", (notification["recipient_id"],)).fetchone()
+    record = {
+        "sent_at": to_iso(now),
+        "userid": notification["recipient_id"],
+        "name": u["name"] if u else "",
+        "kind": notification["kind"],
+        "task_id": notification["task_id"],
+        "content": notification["content"],
+        "link": notification["link"],
+        "simulated": True,
+    }
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(config.MESSAGE_LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dict:
+    """发送待发/失败待重试的消息。
+
+    - 发送前复查事项状态：临期/逾期/周期提醒对应的任务若已销号则置为 cancelled（销号即停）；
+    - 企业微信已配置：调用 wecom.send_text；未配置且为开发环境：写模拟消息日志；
+    - 失败：attempts+1，记录 last_error，按 min(60*attempts, 1800) 秒退避重试。
+    """
+    now = now or now_bj()
+    summary = {"sent": 0, "failed": 0, "cancelled": 0, "skipped": 0}
+    rows = conn.execute(
+        """SELECT id FROM notifications
+           WHERE status IN ('pending', 'failed') AND (next_try_at IS NULL OR next_try_at <= ?)
+           ORDER BY id LIMIT ?""",
+        (to_iso(now), limit),
+    ).fetchall()
+    for r in rows:
+        with db.tx(conn):
+            n_row = conn.execute("SELECT * FROM notifications WHERE id = ?", (r["id"],)).fetchone()
+            if not n_row:
+                continue
+            n = dict(n_row)
+            if n["status"] not in ("pending", "failed"):
+                summary["skipped"] += 1
+                continue
+            if n["next_try_at"] and n["next_try_at"] > to_iso(now):
+                summary["skipped"] += 1
+                continue
+            # 发送前复查状态：销号即停
+            if n["kind"].startswith("remind_") and n["task_id"]:
+                t = conn.execute("SELECT stage FROM tasks WHERE id = ?", (n["task_id"],)).fetchone()
+                if not t or t["stage"] == "closed":
+                    conn.execute(
+                        "UPDATE notifications SET status = 'cancelled', last_error = 'task_closed' WHERE id = ?",
+                        (n["id"],),
+                    )
+                    summary["cancelled"] += 1
+                    continue
+            attempts = int(n["attempts"]) + 1
+            try:
+                if wecom.is_configured():
+                    wecom.send_text(n["recipient_id"], n["content"])
+                    status, err, provider = "sent", "", "wecom"
+                elif config.DEV_MODE:
+                    _mock_send(conn, n, now)
+                    status, err, provider = "sent", "mock", "mock"
+                else:
+                    raise wecom.WecomNotConfigured("生产环境未配置企业微信应用，无法发送消息")
+                conn.execute(
+                    """UPDATE notifications SET status = ?, attempts = ?, sent_at = ?, last_error = ?,
+                              next_try_at = NULL WHERE id = ?""",
+                    (status, attempts, to_iso(now), err, n["id"]),
+                )
+                summary["sent"] += 1
+            except wecom.WecomError as exc:
+                delay = min(60 * attempts, 1800)
+                next_try = to_iso(now + timedelta(seconds=delay))
+                conn.execute(
+                    """UPDATE notifications SET status = 'failed', attempts = ?, last_error = ?,
+                              next_try_at = ? WHERE id = ?""",
+                    (attempts, str(exc)[:500], next_try, n["id"]),
+                )
+                summary["failed"] += 1
+    summary["provider"] = "wecom" if wecom.is_configured() else ("mock" if config.DEV_MODE else "none")
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# 对外入口
+# ---------------------------------------------------------------------------
+
+def run_reminders(now: datetime | None = None) -> dict:
+    """生成提醒 + 发送待发消息（含此前遗留的待发/失败消息）。"""
+    now = now or now_bj()
+    conn = db.get_conn()
+    try:
+        gen = generate_reminders(conn, now)
+        disp = dispatch_pending(conn, now)
+        return {"now": to_iso(now), **gen, **disp}
+    finally:
+        conn.close()
+
+
+def run_sync_org() -> dict:
+    conn = db.get_conn()
+    try:
+        res = wecom.sync_org(conn)
+        return {"synced": True, **res}
+    finally:
+        conn.close()
+
+
+def _main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m app.jobs", description="经营督办定时任务")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_rem = sub.add_parser("reminders", help="生成提醒并发送待发消息")
+    p_rem.add_argument("--now", default=None, help="模拟当前时间，ISO 8601（默认取当前北京时间）")
+    sub.add_parser("sync-org", help="同步企业微信通讯录（需配置 WECOM_* 环境变量）")
+    args = parser.parse_args(argv)
+    db.init_db()
+    if args.cmd == "reminders":
+        result = run_reminders(_parse_now(args.now))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.cmd == "sync-org":
+        try:
+            result = run_sync_org()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        except wecom.WecomError as exc:
+            print(f"企微通讯录同步未完成：{exc}", file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

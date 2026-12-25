@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}选择身份{% endblock %}
+{% block content %}
+<section class="login-head">
+  <h1>本地模拟登录</h1>
+  <p>当前为本地开发环境，尚未接入企业微信。请选择一位成员身份进入，体验对应角色的待办与权限；生产环境会关闭此入口，改由企业微信授权登录。</p>
+  {% if current_user %}
+  <p class="login-current">当前身份：{{ current_user.name }} · {{ current_user.display }}{% if user %}（{{ user.dept_name }} / {{ user.position }}）{% endif %}</p>
+  {% endif %}
+</section>
+{% if error %}<div class="inline-error" role="alert">{{ error }}</div>{% endif %}
+<div class="login-grid">
+  {% for u in users %}
+  <form method="post" action="/login" class="login-form">
+    <input type="hidden" name="userid" value="{{ u.userid }}">
+    <input type="hidden" name="next" value="{{ next }}">
+    <button type="submit" class="login-card">
+      <span class="login-name">{{ u.name }} <span class="login-uid">{{ u.userid }}</span></span>
+      <span class="login-dept">{{ u.dept_text }}{% if u.position %} · {{ u.position }}{% endif %}</span>
+      <span class="login-tags">{% for t in u.tags %}<span class="tag">{{ t }}</span>{% endfor %}</span>
+    </button>
+  </form>
+  {% else %}
+  <div class="empty"><p class="empty-title">暂无可用成员</p><p class="empty-sub">请先执行 <code>python -m app.db init --seed</code> 初始化组织与成员数据。</p></div>
+  {% endfor %}
+</div>
+{% endblock %}

@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}我的待办{% endblock %}
+
+{% macro tab_url(tab_name) -%}
+/?tab={{ tab_name }}{% if f_type %}&type_id={{ f_type }}{% endif %}{% if f_dept %}&dept_id={{ f_dept }}{% endif %}{% if f_due %}&due={{ f_due }}{% endif %}
+{%- endmacro %}
+
+{% block content %}
+<form class="filter-bar" method="get" action="/" id="homeFilterForm">
+  <input type="hidden" name="tab" value="{{ tab }}">
+  <details class="filter-details" id="homeFilters" open>
+    <summary class="filter-toggle">筛选{% if has_filter %} <span class="filter-dot" aria-label="已设置筛选">●</span>{% endif %}</summary>
+    <div class="filter-fields">
+      <label class="filter-field">
+        <span>类型</span>
+        <select class="select" name="type_id" data-autosubmit aria-label="按事项类型筛选">
+          <option value="">全部类型</option>
+          {% for t in types %}<option value="{{ t.id }}"{{ ' selected' if f_type == t.id }}>{{ t.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="filter-field">
+        <span>主办部门</span>
+        <select class="select" name="dept_id" data-autosubmit aria-label="按主办部门筛选">
+          <option value="">全部部门</option>
+          {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if f_dept == d.dept_id }}>{{ d.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="filter-field">
+        <span>截止时间</span>
+        <select class="select" name="due" data-autosubmit aria-label="按截止时间筛选">
+          <option value="">全部时间</option>
+          <option value="overdue"{{ ' selected' if f_due == 'overdue' }}>已逾期</option>
+          <option value="today"{{ ' selected' if f_due == 'today' }}>今天到期</option>
+          <option value="3d"{{ ' selected' if f_due == '3d' }}>3 天内到期</option>
+          <option value="7d"{{ ' selected' if f_due == '7d' }}>7 天内到期</option>
+          <option value="month"{{ ' selected' if f_due == 'month' }}>本月内到期</option>
+        </select>
+      </label>
+      {% if has_filter %}<a class="filter-reset" href="/?tab={{ tab }}">重置筛选</a>{% endif %}
+    </div>
+  </details>
+  <span class="filter-date">{{ today_text }}</span>
+</form>
+
+<div class="home-grid">
+  <section class="panel home-main" aria-label="我的事项">
+    <div class="tabs" role="tablist">
+      <a class="tab{{ ' active' if tab == 'todo' }}" href="{{ tab_url('todo') }}">待我处理 <span class="count">{{ counts.todo }}</span></a>
+      <a class="tab{{ ' active' if tab == 'related' }}" href="{{ tab_url('related') }}">我经手的 <span class="count">{{ counts.related }}</span></a>
+      <a class="tab{{ ' active' if tab == 'closed' }}" href="{{ tab_url('closed') }}">已办结 <span class="count">{{ counts.closed }}</span></a>
+    </div>
+
+    <div class="list-body">
+      {% if items %}
+      {% for it in items %}
+      <article class="todo-item{{ ' is-overdue' if it.is_overdue }} item-{{ tab }}">
+        <div class="todo-main">
+          <a class="todo-title" href="/tasks/{{ it.id }}">{{ it.title }}</a>
+          <div class="todo-meta">
+            {{ it.code }} · {{ it.type_name }} · 主办 {{ it.owner_dept_name }}{% if it.helper_names %}（协办：{{ it.helper_names }}）{% endif %}
+            {% if it.assignee_name %} · <span class="todo-assignee">经办人 {{ it.assignee_name }}</span>{% else %} · <span class="todo-assignee">经办人待指定</span>{% endif %}
+          </div>
+          {% if it.last_event_action == 'reject' and it.stage != 'closed' and it.latest_reject_note %}
+          <div class="todo-reject">退回原因：{{ it.latest_reject_note }}</div>
+          {% endif %}
+        </div>
+        <div class="todo-side">
+          <div class="todo-deadline">
+            <span class="due-date">{{ it.due_on[5:] }} 截止</span>
+            <span class="due-state {{ it.deadline_class }}">{{ it.deadline_text }}</span>
+          </div>
+          {% if tab == 'todo' %}
+          <a class="btn btn-primary todo-action" href="{{ it.my_action.href }}">{{ it.my_action.label }}</a>
+          {% else %}
+          <a class="btn btn-outline todo-action" href="/tasks/{{ it.id }}">查看</a>
+          {% endif %}
+        </div>
+      </article>
+      {% endfor %}
+      {% else %}
+      <div class="empty">
+        {% if has_filter %}
+          <p class="empty-title">当前筛选条件下没有事项</p>
+          <p class="empty-sub">可放宽筛选条件，或<a class="text-link" href="/?tab={{ tab }}">清除筛选</a>。</p>
+        {% elif tab == 'todo' %}
+          <p class="empty-title">当前没有待你处理的事项</p>
+          {% if user.is_exec %}
+          <p class="empty-sub">高管账号为只读查看，可前往<a class="text-link" href="/stats">统计分析</a>或<a class="text-link" href="/ledger">督办台账</a>查看。</p>
+          {% else %}
+          <p class="empty-sub">{% if counts.related %}有 {{ counts.related }} 项经手事项正由他人办理，可在“我经手的”中查看。{% else %}你经手的事项均已办结。{% endif %}</p>
+          {% endif %}
+        {% elif tab == 'related' %}
+          <p class="empty-title">没有正由他人办理的经手事项</p>
+          <p class="empty-sub">{% if user.is_exec %}高管账号不参与具体办理，可前往<a class="text-link" href="/stats">统计分析</a>查看整体情况。{% else %}与你相关的事项都在“待我处理”或“已办结”中。{% endif %}</p>
+        {% else %}
+          <p class="empty-title">还没有已办结的事项</p>
+          <p class="empty-sub">事项经战略经营部复核销号后会显示在这里。</p>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <aside class="side-stack" aria-label="提醒">
+    <section class="panel side-card">
+      <div class="panel-head">
+        <h2 class="panel-title">近期截止</h2>
+        <span class="panel-hint">7 天内 · 我经办或审核</span>
+      </div>
+      <div class="panel-body">
+        {% if data.upcoming %}
+        <ul class="plain-list">
+          {% for u in data.upcoming %}
+          <li class="side-item">
+            <span class="side-date">{{ u.due_on[5:] }}</span>
+            <a class="side-title" href="/tasks/{{ u.id }}">{{ u.title }}</a>
+            <span class="side-tag due-state {{ u.deadline_class }}">{{ u.deadline_text }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="side-empty">近 7 天没有到期事项。</p>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="panel side-card">
+      <div class="panel-head">
+        <h2 class="panel-title">退回提醒</h2>
+        {% if data.rejects %}<span class="panel-hint warn">需补充后重新提交</span>{% endif %}
+      </div>
+      <div class="panel-body">
+        {% if data.rejects %}
+        <ul class="plain-list">
+          {% for r in data.rejects %}
+          <li class="reject-item">
+            <div class="reject-head">
+              <a class="reject-title" href="/tasks/{{ r.id }}">{{ r.title }}</a>
+              <span class="reject-time">{{ r.actor_name }} · {{ r.time_text }}</span>
+            </div>
+            <p class="reject-note">退回原因：{{ r.note }}</p>
+            <a class="reject-link" href="{{ r.href }}">{{ r.action_label }} →</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="side-empty">暂无退回事项。</p>
+        {% endif %}
+      </div>
+    </section>
+  </aside>
+</div>
+{% endblock %}

@@ -1,0 +1,1640 @@
+"""督办业务核心：状态流转、权限校验、操作记录、统计口径与提醒计划。
+
+- 所有权限判断都在后端完成（页面与 API 共用本模块）。
+- 写操作在同一事务内完成：校验 -> 更新事项(version+1) -> 追加事件 -> 写入待发消息。
+- 错误统一抛 AppError，由 main.py 转为 401/403/404/409/422 JSON 或错误页。
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import re
+from datetime import date, datetime, timedelta
+
+from . import config
+from . import db
+from .timeutil import at, iso_to_date, md, now_bj, to_iso, today_bj
+
+
+# ---------------------------------------------------------------------------
+# 错误与字典
+# ---------------------------------------------------------------------------
+
+class AppError(Exception):
+    def __init__(self, status_code: int, code: str, message: str, extra: dict | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.extra = extra or {}
+
+
+STAGE_LABELS = {
+    "pending_assign": "待指定经办人",
+    "working": "推进中",
+    "progress_review": "待确认进度",
+    "dept_review": "待部门审核",
+    "final_review": "待战略经营部复核",
+    "closed": "已销号",
+}
+
+DISPLAY_STATUS_LABELS = {
+    "open": "推进中",
+    "overdue_open": "超期推进中",
+    "on_time_closed": "按时关闭",
+    "late_closed": "超期关闭",
+}
+
+ACTION_LABELS = {
+    "create": "建单派发",
+    "assign": "指定经办人",
+    "report": "填报进度",
+    "confirm_progress": "确认进度",
+    "submit_close": "申请闭环",
+    "approve_dept": "部门审核通过",
+    "approve_final": "复核通过并销号",
+    "reject": "退回",
+    "transfer": "转交经办人",
+}
+
+REVIEW_ACTIONS = {"confirm_progress", "approve_dept", "approve_final"}
+
+NOTIFY_KIND_LABELS = {
+    "assign_todo": "待指定经办人",
+    "helper_notice": "协办知悉",
+    "assigned": "经办人指派",
+    "progress_todo": "待确认进度",
+    "progress_confirmed": "进度已确认",
+    "dept_review_todo": "待部门审核",
+    "final_review_todo": "待复核销号",
+    "closed_notice": "销号通知",
+    "rejected": "退回通知",
+    "remind_regular": "定期填报提醒",
+    "remind_upcoming": "临期预警",
+    "remind_overdue": "逾期提醒",
+}
+
+NOTIFY_STATUS_LABELS = {
+    "pending": "待发送",
+    "sent": "已发送",
+    "failed": "发送失败",
+    "cancelled": "已取消",
+}
+
+ROOT_DEPT_ID = 1
+DEFAULT_REMINDER = {
+    "period": "weekly", "weekday": 1, "time": "09:00",
+    "lead_days": 3, "overdue_every_days": 1,
+}
+
+
+# ---------------------------------------------------------------------------
+# 组织、人员与角色
+# ---------------------------------------------------------------------------
+
+def unique_nonempty(items) -> list[str]:
+    out: list[str] = []
+    for x in items:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def get_user(conn, userid: str) -> dict | None:
+    row = conn.execute("SELECT * FROM users WHERE userid = ?", (userid,)).fetchone()
+    return dict(row) if row else None
+
+
+def user_context(conn, userid: str) -> dict | None:
+    """汇总当前用户身份：部门、岗位、角色、管理范围。用户不存在或已停用返回 None。"""
+    row = conn.execute("SELECT * FROM users WHERE userid = ?", (userid,)).fetchone()
+    if not row or not row["active"]:
+        return None
+    user = dict(row)
+    mems = conn.execute(
+        """SELECT m.dept_id, m.is_leader, d.name AS dept_name, d.sort
+           FROM memberships m JOIN departments d ON d.dept_id = m.dept_id
+           WHERE m.userid = ? AND d.active = 1
+           ORDER BY m.is_leader DESC, d.sort, d.dept_id""",
+        (userid,),
+    ).fetchall()
+    dept_ids = [m["dept_id"] for m in mems]
+    leader_depts = [m["dept_id"] for m in mems if m["is_leader"]]
+    roles_rows = conn.execute("SELECT role, scope_dept_id FROM roles WHERE userid = ?", (userid,)).fetchall()
+    role_names: list[str] = []
+    reviewer_depts: list[int] = []
+    exec_scopes: list[int] = []
+    is_admin = False
+    is_exec = False
+    for r in roles_rows:
+        role, scope = r["role"], int(r["scope_dept_id"])
+        if role not in role_names:
+            role_names.append(role)
+        if role == "admin":
+            is_admin = True
+        elif role == "exec":
+            is_exec = True
+            exec_scopes.append(scope)
+        elif role == "reviewer" and scope > 0:
+            reviewer_depts.append(scope)
+    is_exec_all = is_exec and (0 in exec_scopes or not exec_scopes)
+    managed = sorted(set(leader_depts) | set(reviewer_depts))
+    primary = mems[0] if mems else None
+    position = user["position"] or ("督办管理员" if is_admin else "经办人")
+    return {
+        "userid": userid,
+        "name": user["name"],
+        "position": position,
+        "dept_id": primary["dept_id"] if primary else None,
+        "dept_name": primary["dept_name"] if primary else "",
+        "dept_ids": dept_ids,
+        "leader_dept_ids": leader_depts,
+        "reviewer_dept_ids": sorted(set(reviewer_depts)),
+        "managed_dept_ids": managed,
+        "is_admin": is_admin,
+        "is_exec": is_exec,
+        "is_exec_all": is_exec_all,
+        "exec_scopes": sorted(set(s for s in exec_scopes if s > 0)),
+        "roles": role_names,
+        "display": f"{primary['dept_name'] if primary else ''} / {position}".strip(" /"),
+    }
+
+
+def list_active_admins(conn) -> list[str]:
+    rows = conn.execute(
+        """SELECT DISTINCT r.userid FROM roles r JOIN users u ON u.userid = r.userid
+           WHERE r.role = 'admin' AND u.active = 1 ORDER BY r.userid"""
+    ).fetchall()
+    return [r["userid"] for r in rows]
+
+
+def dept_options(conn) -> list[dict]:
+    """可选主办/协办部门（排除公司根节点）。"""
+    rows = conn.execute(
+        "SELECT dept_id, parent_id, name FROM departments WHERE active = 1 AND dept_id != ? ORDER BY sort, dept_id",
+        (ROOT_DEPT_ID,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def dept_members(conn, dept_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT u.userid, u.name, u.position, m.is_leader
+           FROM memberships m JOIN users u ON u.userid = m.userid
+           WHERE m.dept_id = ? AND u.active = 1 ORDER BY m.is_leader DESC, u.userid""",
+        (dept_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def resolve_reviewer(conn, dept_id: int) -> dict | None:
+    """确定部门审核人（主办负责人）：
+    1) 部门恰有一位在职负责人 -> 该负责人；
+    2) 负责人缺失或多位 -> 取管理员在配置中指定的审核人（roles.reviewer + scope_dept_id）；
+    3) 仍无法确定 -> None（建单时阻止派发）。
+    返回 {"userid","name","source"} 或 None。
+    """
+    leaders = conn.execute(
+        """SELECT u.userid, u.name FROM memberships m JOIN users u ON u.userid = m.userid
+           WHERE m.dept_id = ? AND m.is_leader = 1 AND u.active = 1 ORDER BY u.userid""",
+        (dept_id,),
+    ).fetchall()
+    if len(leaders) == 1:
+        return {"userid": leaders[0]["userid"], "name": leaders[0]["name"], "source": "leader"}
+    designated = conn.execute(
+        """SELECT u.userid, u.name FROM roles r JOIN users u ON u.userid = r.userid
+           WHERE r.role = 'reviewer' AND r.scope_dept_id = ? AND u.active = 1 ORDER BY u.userid""",
+        (dept_id,),
+    ).fetchall()
+    if len(designated) == 1:
+        return {"userid": designated[0]["userid"], "name": designated[0]["name"], "source": "designated"}
+    return None
+
+
+def dept_reviewer_map(conn) -> dict[int, dict | None]:
+    out: dict[int, dict | None] = {}
+    for d in dept_options(conn):
+        out[d["dept_id"]] = resolve_reviewer(conn, d["dept_id"])
+    return out
+
+
+def org_search(conn, dept_id: int | None = None, q: str | None = None) -> dict:
+    q = (q or "").strip()
+    depts = db.rows_to_dicts(conn.execute(
+        "SELECT dept_id, parent_id, name FROM departments WHERE active = 1 ORDER BY sort, dept_id"
+    ).fetchall())
+    sql = """SELECT DISTINCT u.userid, u.name, u.position,
+                    (SELECT GROUP_CONCAT(m2.dept_id) FROM memberships m2 WHERE m2.userid = u.userid) AS dept_ids,
+                    (SELECT MAX(m3.is_leader) FROM memberships m3 WHERE m3.userid = u.userid) AS is_leader
+             FROM users u JOIN memberships m ON m.userid = u.userid
+             WHERE u.active = 1"""
+    params: list = []
+    if dept_id is not None:
+        sql += " AND m.dept_id = ?"
+        params.append(dept_id)
+    if q:
+        sql += " AND (u.name LIKE ? OR u.userid LIKE ?)"
+        params.extend([f"%{q}%", f"%{q}%"])
+    sql += " ORDER BY u.userid"
+    users = []
+    for r in conn.execute(sql, params).fetchall():
+        users.append({
+            "userid": r["userid"], "name": r["name"], "position": r["position"],
+            "dept_ids": [int(x) for x in (r["dept_ids"] or "").split(",") if x],
+            "is_leader": bool(r["is_leader"]),
+        })
+    if q:
+        depts = [d for d in conn.execute(
+            "SELECT dept_id, parent_id, name FROM departments WHERE active = 1 AND name LIKE ? ORDER BY sort, dept_id",
+            (f"%{q}%",),
+        ).fetchall()]
+        depts = [dict(d) for d in depts]
+    return {"departments": depts, "users": users}
+
+
+# ---------------------------------------------------------------------------
+# 权限
+# ---------------------------------------------------------------------------
+
+def visibility_clause(conn, user: dict) -> tuple[str, list]:
+    """列表/统计可见范围（t 为 tasks 别名）。返回 (sql, params)。"""
+    if user["is_admin"] or user["is_exec_all"]:
+        return "1=1", []
+    depts = sorted(set(user["managed_dept_ids"]) | set(user["exec_scopes"]))
+    ors = ["t.reviewer_id = ?", "t.assignee_id = ?", "t.created_by = ?"]
+    params: list = [user["userid"], user["userid"], user["userid"]]
+    if depts:
+        ph = ",".join("?" * len(depts))
+        ors.append(f"t.owner_dept_id IN ({ph})")
+        params.extend(depts)
+        ors.append(f"EXISTS (SELECT 1 FROM task_helpers h WHERE h.task_id = t.id AND h.dept_id IN ({ph}))")
+        params.extend(depts)
+    return "(" + " OR ".join(ors) + ")", params
+
+
+def related_clause(conn, user: dict) -> tuple[str, list]:
+    """与本人有关的事项：本人是审核人/经办人/建单人，或本人负责（含指定审核）的部门主办/协办。"""
+    depts = sorted(set(user["managed_dept_ids"]) | set(user["exec_scopes"]))
+    ors = ["t.reviewer_id = ?", "t.assignee_id = ?", "t.created_by = ?"]
+    params: list = [user["userid"], user["userid"], user["userid"]]
+    if depts:
+        ph = ",".join("?" * len(depts))
+        ors.append(f"t.owner_dept_id IN ({ph})")
+        params.extend(depts)
+        ors.append(f"EXISTS (SELECT 1 FROM task_helpers h WHERE h.task_id = t.id AND h.dept_id IN ({ph}))")
+        params.extend(depts)
+    return "(" + " OR ".join(ors) + ")", params
+
+
+def can_view_task(conn, user: dict, task: dict, helper_ids: list[int] | None = None) -> bool:
+    if user["is_admin"] or user["is_exec_all"]:
+        return True
+    uid = user["userid"]
+    if task["reviewer_id"] == uid or task["assignee_id"] == uid or task["created_by"] == uid:
+        return True
+    if helper_ids is None:
+        helper_ids = get_helper_dept_ids(conn, task["id"])
+    scopes = set(user["managed_dept_ids"]) | set(user["exec_scopes"])
+    if scopes and (task["owner_dept_id"] in scopes or any(h in scopes for h in helper_ids)):
+        return True
+    return False
+
+
+def stats_scope_depts(conn, user: dict) -> list[int] | None:
+    """统计/台账可查看的部门范围：None=全部；list=限定这些主办部门。"""
+    if user["is_admin"] or user["is_exec_all"]:
+        return None
+    return sorted(set(user["managed_dept_ids"]) | set(user["exec_scopes"]))
+
+
+def _actor_role_ok(user: dict, task: dict, action: str) -> bool:
+    uid = user["userid"]
+    is_rev = task["reviewer_id"] == uid
+    is_admin = user["is_admin"]
+    if action == "assign":
+        return is_rev
+    if action in ("report", "submit_close"):
+        return task["assignee_id"] == uid
+    if action in ("confirm_progress", "approve_dept"):
+        return is_rev
+    if action == "approve_final":
+        return is_admin
+    if action == "reject":
+        if task["stage"] in ("progress_review", "dept_review"):
+            return is_rev
+        if task["stage"] == "final_review":
+            return is_admin
+        return is_rev or is_admin  # 阶段不可退回时：有审核身份则报 409，否则 403
+    if action == "transfer":
+        return is_admin
+    return False
+
+
+ROLE_FORBIDDEN_MSG = {
+    "assign": "仅主办部门负责人可指定经办人",
+    "report": "仅经办人可填报进度",
+    "submit_close": "仅经办人可申请闭环",
+    "confirm_progress": "仅主办部门负责人可确认进度",
+    "approve_dept": "仅主办部门负责人可审核闭环",
+    "approve_final": "仅战略经营部可复核销号",
+    "reject": "仅当前环节审核人可退回",
+    "transfer": "仅战略经营部管理员可转交",
+}
+
+
+def allowed_actions(conn, user: dict, task: dict) -> list[str]:
+    """当前用户在当前事项、当前阶段可执行的动作。"""
+    stage = task["stage"]
+    out: list[str] = []
+    if task["reviewer_id"] == user["userid"]:
+        if stage == "pending_assign":
+            out.append("assign")
+        elif stage == "progress_review":
+            out += ["confirm_progress", "reject"]
+        elif stage == "dept_review":
+            out += ["approve_dept", "reject"]
+    if task["assignee_id"] == user["userid"] and stage == "working":
+        out += ["report", "submit_close"]
+    if user["is_admin"]:
+        if stage == "final_review":
+            out += ["approve_final", "reject"]
+        if stage != "closed" and task.get("assignee_id") and not task.get("assignee_active", 1):
+            out.append("transfer")
+    return out
+
+
+def can_transfer_task(task: dict) -> bool:
+    return bool(task.get("assignee_id")) and task["stage"] != "closed" and not task.get("assignee_active", 1)
+
+
+# ---------------------------------------------------------------------------
+# 事项读取与展示
+# ---------------------------------------------------------------------------
+
+_TASK_SELECT = """
+SELECT t.*, tt.name AS type_name, tt.reminder_json AS type_reminder_json,
+       d.name AS owner_dept_name, d.sort AS owner_dept_sort,
+       ru.name AS reviewer_name, ru.active AS reviewer_active,
+       au.name AS assignee_name, au.active AS assignee_active
+FROM tasks t
+JOIN task_types tt ON tt.id = t.type_id
+JOIN departments d ON d.dept_id = t.owner_dept_id
+JOIN users ru ON ru.userid = t.reviewer_id
+LEFT JOIN users au ON au.userid = t.assignee_id
+"""
+
+
+def _fetch_task_row(conn, task_id: int) -> dict | None:
+    row = conn.execute(_TASK_SELECT + " WHERE t.id = ?", (task_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_task_row_or_404(conn, task_id: int) -> dict:
+    task = _fetch_task_row(conn, task_id)
+    if not task:
+        raise AppError(404, "TASK_NOT_FOUND", "事项不存在")
+    return task
+
+
+def get_helper_dept_ids(conn, task_id: int) -> list[int]:
+    rows = conn.execute("SELECT dept_id FROM task_helpers WHERE task_id = ? ORDER BY dept_id", (task_id,)).fetchall()
+    return [r["dept_id"] for r in rows]
+
+
+def get_helper_depts(conn, task_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT h.dept_id, d.name FROM task_helpers h JOIN departments d ON d.dept_id = h.dept_id
+           WHERE h.task_id = ? ORDER BY d.sort, d.dept_id""",
+        (task_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _helpers_map(conn, task_ids: list[int]) -> dict[int, list[dict]]:
+    out: dict[int, list[dict]] = {}
+    if not task_ids:
+        return out
+    ph = ",".join("?" * len(task_ids))
+    rows = conn.execute(
+        f"""SELECT h.task_id, h.dept_id, d.name FROM task_helpers h
+            JOIN departments d ON d.dept_id = h.dept_id
+            WHERE h.task_id IN ({ph}) ORDER BY d.sort, d.dept_id""",
+        task_ids,
+    ).fetchall()
+    for r in rows:
+        out.setdefault(r["task_id"], []).append({"dept_id": r["dept_id"], "name": r["name"]})
+    return out
+
+
+def _last_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
+    out: dict[int, dict] = {}
+    if not task_ids:
+        return out
+    ph = ",".join("?" * len(task_ids))
+    rows = conn.execute(
+        f"""SELECT e.*, u.name AS actor_name FROM events e JOIN users u ON u.userid = e.actor_id
+            WHERE e.id IN (SELECT MAX(id) FROM events WHERE task_id IN ({ph}) GROUP BY task_id)""",
+        task_ids,
+    ).fetchall()
+    for r in rows:
+        out[r["task_id"]] = dict(r)
+    return out
+
+
+def reminder_rule(task_or_type: dict) -> dict:
+    raw = task_or_type.get("type_reminder_json") or task_or_type.get("reminder_json") or "{}"
+    if isinstance(raw, str):
+        try:
+            rule = json.loads(raw)
+        except (ValueError, TypeError):
+            rule = {}
+    else:
+        rule = dict(raw or {})
+    merged = dict(DEFAULT_REMINDER)
+    merged.update({k: v for k, v in rule.items() if v is not None})
+    return merged
+
+
+def deadline_info(task: dict, today: date | None = None) -> dict:
+    """展示状态与期限提示（逾期红 / 临期橙由 class 控制）。"""
+    today = today or today_bj()
+    due = date.fromisoformat(task["due_on"])
+    stage = task["stage"]
+    rule = reminder_rule(task)
+    lead_days = int(rule.get("lead_days", 3) or 0)
+    if stage == "closed" and task.get("closed_at"):
+        cdate = iso_to_date(task["closed_at"])
+        late = (cdate - due).days
+        if late <= 0:
+            return {"display_status": "on_time_closed", "display_status_label": "按时关闭",
+                    "deadline_class": "closed-ok", "deadline_text": "按时关闭",
+                    "overdue_days": 0, "days_left": None, "closed_date": cdate.isoformat(),
+                    "closed_late_days": 0}
+        return {"display_status": "late_closed", "display_status_label": "超期关闭",
+                "deadline_class": "closed-late", "deadline_text": f"超期 {late} 天关闭",
+                "overdue_days": 0, "days_left": None, "closed_date": cdate.isoformat(),
+                "closed_late_days": late}
+    delta = (due - today).days
+    if delta < 0:
+        return {"display_status": "overdue_open", "display_status_label": "超期推进中",
+                "deadline_class": "overdue", "deadline_text": f"已逾期 {-delta} 天",
+                "overdue_days": -delta, "days_left": delta, "closed_date": None, "closed_late_days": None}
+    if delta == 0:
+        return {"display_status": "open", "display_status_label": "推进中",
+                "deadline_class": "urgent", "deadline_text": "今天到期",
+                "overdue_days": 0, "days_left": 0, "closed_date": None, "closed_late_days": None}
+    if delta <= lead_days:
+        return {"display_status": "open", "display_status_label": "推进中",
+                "deadline_class": "near", "deadline_text": f"剩 {delta} 天 · 临期",
+                "overdue_days": 0, "days_left": delta, "closed_date": None, "closed_late_days": None}
+    return {"display_status": "open", "display_status_label": "推进中",
+            "deadline_class": "normal", "deadline_text": f"剩 {delta} 天",
+            "overdue_days": 0, "days_left": delta, "closed_date": None, "closed_late_days": None}
+
+
+def primary_action(user: dict, task: dict, allowed: list[str], last_event: dict | None) -> dict:
+    """给首页每一行一个明确动作（文案 + 跳转）。"""
+    tid = task["id"]
+    if "assign" in allowed:
+        return {"action": "assign", "label": "指定经办人", "href": f"/tasks/{tid}#action", "primary": True}
+    if task["stage"] == "working" and task["assignee_id"] == user["userid"]:
+        if last_event and last_event["action"] == "reject":
+            return {"action": "submit_close", "label": "补充材料", "href": f"/tasks/{tid}/fill", "primary": True}
+        return {"action": "report", "label": "填报进度", "href": f"/tasks/{tid}/fill", "primary": True}
+    if "confirm_progress" in allowed:
+        return {"action": "confirm_progress", "label": "确认进度", "href": f"/tasks/{tid}/review", "primary": True}
+    if "approve_dept" in allowed:
+        return {"action": "approve_dept", "label": "审核闭环", "href": f"/tasks/{tid}/review", "primary": True}
+    if "approve_final" in allowed:
+        return {"action": "approve_final", "label": "复核销号", "href": f"/tasks/{tid}/review", "primary": True}
+    return {"action": "view", "label": "查看", "href": f"/tasks/{tid}", "primary": False}
+
+
+def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user: dict,
+                  today: date | None = None) -> dict:
+    t = dict(task)
+    t.pop("type_reminder_json", None)
+    t["helper_depts"] = helpers
+    t["helper_dept_ids"] = [h["dept_id"] for h in helpers]
+    t["helper_names"] = "、".join(h["name"] for h in helpers)
+    t.update(deadline_info(task, today))
+    t["stage_label"] = STAGE_LABELS[task["stage"]]
+    allowed = allowed_actions(None, user, task)
+    t["allowed_actions"] = allowed
+    t["my_action"] = primary_action(user, task, allowed, last_event)
+    t["last_event_action"] = last_event["action"] if last_event else None
+    t["latest_reject_note"] = (last_event.get("note") or "") if (last_event and last_event["action"] == "reject") else None
+    t["is_overdue"] = t["display_status"] == "overdue_open"
+    t["created_date"] = task["created_at"][:10]
+    return t
+
+
+def list_events(conn, task_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT e.*, u.name AS actor_name, u.position AS actor_position
+           FROM events e JOIN users u ON u.userid = e.actor_id
+           WHERE e.task_id = ? ORDER BY e.id ASC""",
+        (task_id,),
+    ).fetchall()
+    events = []
+    files_map: dict[int, list[dict]] = {}
+    ids = [r["id"] for r in rows]
+    if ids:
+        ph = ",".join("?" * len(ids))
+        frows = conn.execute(
+            f"""SELECT ef.event_id, f.id AS file_id, f.name FROM event_files ef
+                JOIN files f ON f.id = ef.file_id WHERE ef.event_id IN ({ph}) ORDER BY f.id""",
+            ids,
+        ).fetchall()
+        for fr in frows:
+            files_map.setdefault(fr["event_id"], []).append({"file_id": fr["file_id"], "name": fr["name"]})
+    for r in rows:
+        e = dict(r)
+        e["action_label"] = ACTION_LABELS.get(e["action"], e["action"])
+        e["files"] = files_map.get(e["id"], [])
+        e["date_text"] = e["created_at"][5:16].replace("T", " ")
+        events.append(e)
+    return events
+
+
+def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -> dict:
+    task = get_task_row_or_404(conn, task_id)
+    helpers = get_helper_depts(conn, task_id)
+    helper_ids = [h["dept_id"] for h in helpers]
+    if not can_view_task(conn, user, task, helper_ids):
+        raise AppError(403, "FORBIDDEN", "你没有权限查看该事项")
+    events = list_events(conn, task_id)
+    last_event = events[-1] if events else None
+    t = decorate_task(task, helpers, last_event, user, today)
+    t["events"] = events
+    t["reviewer_active"] = bool(task["reviewer_active"])
+    # 最新进展（最近一次填报或闭环申请）
+    latest_note = None
+    for e in reversed(events):
+        if e["action"] in ("report", "submit_close"):
+            latest_note = {
+                "note": e["note"], "actor_name": e["actor_name"], "created_at": e["created_at"],
+                "action_label": e["action_label"], "time_text": e["created_at"][5:16].replace("T", " "),
+            }
+            break
+    t["latest_note"] = latest_note
+    # 当前有效的退回（最新事件为退回且事项未销号）
+    t["latest_reject"] = None
+    if events and events[-1]["action"] == "reject" and task["stage"] != "closed":
+        le = events[-1]
+        t["latest_reject"] = {"note": le["note"], "actor_name": le["actor_name"],
+                              "time_text": le["created_at"][5:16].replace("T", " ")}
+    t["source_file"] = None
+    if task.get("source_file_id"):
+        f = conn.execute("SELECT id, name FROM files WHERE id = ?", (task["source_file_id"],)).fetchone()
+        if f:
+            t["source_file"] = {"file_id": f["id"], "name": f["name"]}
+    assignees = []
+    if "assign" in t["allowed_actions"] or "transfer" in t["allowed_actions"]:
+        assignees = dept_members(conn, task["owner_dept_id"])
+    t["assignees"] = assignees
+    return t
+
+
+def listing_filters_sql(filters: dict) -> tuple[list[str], list]:
+    where: list[str] = []
+    params: list = []
+    if filters.get("stage"):
+        where.append("t.stage = ?")
+        params.append(filters["stage"])
+    if filters.get("dept_id"):
+        where.append("t.owner_dept_id = ?")
+        params.append(int(filters["dept_id"]))
+    if filters.get("type_id"):
+        where.append("t.type_id = ?")
+        params.append(int(filters["type_id"]))
+    q = (filters.get("q") or "").strip()
+    if q:
+        where.append("(t.title LIKE ? OR t.code LIKE ? OR t.source LIKE ?)")
+        params.extend([f"%{q}%"] * 3)
+    return where, params
+
+
+def _bind_named(sql_text: str, params: list, named: dict) -> str:
+    """把位置参数占位符 ? 依次绑定为命名参数，便于与 :as_of 等命名参数混用。"""
+    out = sql_text
+    for p in params:
+        key = f"p{len(named)}"
+        named[key] = p
+        out = out.replace("?", f":{key}", 1)
+    return out
+
+
+BUCKET_SQL = {
+    "due": "t.due_on <= :as_of",
+    "closed": "t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of",
+    "on_time": ("t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of "
+                "AND substr(t.closed_at, 1, 10) <= t.due_on"),
+    "overdue_open": "t.due_on <= :as_of AND NOT (t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of)",
+    "late_closed": ("t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of "
+                    "AND substr(t.closed_at, 1, 10) > t.due_on"),
+    "open": "NOT (t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of) AND t.due_on >= :as_of",
+    "not_due": "t.due_on > :as_of",
+    "overdue": "t.stage != 'closed' AND t.due_on < :as_of",
+}
+BUCKET_LABELS = {
+    "due": "已到期事项",
+    "closed": "已闭环（已销号）事项",
+    "on_time": "按时闭环事项",
+    "overdue_open": "超期推进中事项",
+    "late_closed": "超期关闭事项",
+    "open": "推进中事项（未到期）",
+    "not_due": "尚未到期事项",
+}
+
+
+def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None,
+               dept_id: int | None = None, type_id: int | None = None,
+               bucket: str | None = None, as_of: str | date | None = None,
+               q: str | None = None, page: int = 1, page_size: int = 20,
+               today: date | None = None) -> dict:
+    today = today or today_bj()
+    page = max(1, int(page or 1))
+    page_size = max(1, min(100, int(page_size or 20)))
+    named: dict = {}
+    where: list[str] = []
+    vis_sql, vis_params = visibility_clause(conn, user)
+    where.append(_bind_named(vis_sql, vis_params, named))
+    if mine:
+        rel_sql, rel_params = related_clause(conn, user)
+        where.append(_bind_named(rel_sql, rel_params, named))
+    if stage:
+        where.append("t.stage = :stage")
+        named["stage"] = stage
+    if dept_id:
+        where.append("t.owner_dept_id = :dept_id")
+        named["dept_id"] = int(dept_id)
+    if type_id:
+        where.append("t.type_id = :type_id")
+        named["type_id"] = int(type_id)
+    q_clean = (q or "").strip()
+    if q_clean:
+        where.append("(t.title LIKE :q OR t.code LIKE :q OR t.source LIKE :q)")
+        named["q"] = f"%{q_clean}%"
+    if bucket:
+        if bucket not in BUCKET_SQL:
+            raise AppError(422, "VALIDATION_ERROR", f"未知的清单口径：{bucket}")
+        as_of_date = as_of or today
+        if isinstance(as_of_date, str):
+            try:
+                as_of_date = date.fromisoformat(as_of_date[:10])
+            except ValueError:
+                raise AppError(422, "VALIDATION_ERROR", "as_of 日期格式应为 YYYY-MM-DD")
+        where.append(BUCKET_SQL[bucket])
+        named["as_of"] = as_of_date.isoformat()
+    where_sql = " WHERE " + " AND ".join(where)
+    total = conn.execute(f"SELECT COUNT(*) AS c FROM tasks t{where_sql}", named).fetchone()["c"]
+    rows = conn.execute(
+        _TASK_SELECT + where_sql +
+        " ORDER BY CASE WHEN t.stage = 'closed' THEN 1 ELSE 0 END, t.due_on ASC, t.id ASC LIMIT :limit OFFSET :offset",
+        {**named, "limit": page_size, "offset": (page - 1) * page_size},
+    ).fetchall()
+    tasks = [dict(r) for r in rows]
+    ids = [t["id"] for t in tasks]
+    helpers = _helpers_map(conn, ids)
+    last_events = _last_events_map(conn, ids)
+    items = [decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today) for t in tasks]
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+# ---------------------------------------------------------------------------
+# 写操作：建单、动作流转
+# ---------------------------------------------------------------------------
+
+def _clean_text(value, field: str, *, required: bool = True, max_len: int = 2000) -> str:
+    text = "" if value is None else str(value).strip()
+    if required and not text:
+        raise AppError(422, "VALIDATION_ERROR", f"「{field}」不能为空")
+    if len(text) > max_len:
+        raise AppError(422, "VALIDATION_ERROR", f"「{field}」不能超过 {max_len} 字")
+    return text
+
+
+def _parse_date_field(value, field: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    text = ("" if value is None else str(value)).strip()
+    if not text:
+        raise AppError(422, "VALIDATION_ERROR", f"「{field}」不能为空")
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        raise AppError(422, "VALIDATION_ERROR", f"「{field}」日期格式应为 YYYY-MM-DD")
+
+
+def _next_task_code(conn, day: date) -> str:
+    year = day.year
+    prefix = f"DB-{year}-"
+    row = conn.execute("SELECT MAX(code) AS m FROM tasks WHERE code LIKE ?", (prefix + "%",)).fetchone()
+    seq = 0
+    if row and row["m"]:
+        try:
+            seq = int(str(row["m"]).rsplit("-", 1)[1])
+        except (ValueError, IndexError):
+            seq = 0
+    return f"{prefix}{seq + 1:04d}"
+
+
+def _insert_event(conn, task_id: int, action: str, actor_id: str, note: str,
+                  from_stage: str | None, to_stage: str | None, now: datetime) -> int:
+    cur = conn.execute(
+        """INSERT INTO events (task_id, action, actor_id, note, from_stage, to_stage, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (task_id, action, actor_id, note, from_stage, to_stage, to_iso(now)),
+    )
+    return int(cur.lastrowid)
+
+
+def _link_text(task_id: int) -> str:
+    return f"{config.BASE_URL}/tasks/{task_id}"
+
+
+def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: str, content: str,
+                         link: str, dedup_key: str, now: datetime) -> bool:
+    """写入待发消息；接收人不存在/已停用时跳过。返回是否新增。"""
+    u = conn.execute("SELECT active FROM users WHERE userid = ?", (recipient_id,)).fetchone()
+    if not u or not u["active"]:
+        return False
+    cur = conn.execute(
+        """INSERT OR IGNORE INTO notifications
+           (task_id, recipient_id, kind, content, link, dedup_key, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
+        (task_id, recipient_id, kind, content, link, dedup_key, to_iso(now)),
+    )
+    return cur.rowcount > 0
+
+
+def _msg(task: dict, line: str) -> str:
+    """统一消息模板：标题、说明、截止/部门、跳转链接。"""
+    return (
+        f"【经营督办】{task['code']}《{task['title']}》\n"
+        f"{line}\n"
+        f"截止 {task['due_on']} · 主办：{task.get('owner_dept_name', '')}\n"
+        f"{_link_text(task['id'])}"
+    )
+
+
+def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name: str,
+                      now: datetime, note: str = "", new_assignee: str | None = None) -> None:
+    task = _fetch_task_row(conn, task_id)
+    link = _link_text(task_id)
+    admin_ids = list_active_admins(conn)
+
+    def send(recipient: str, kind: str, line: str, suffix: str = "") -> None:
+        if not recipient:
+            return
+        dedup = f"evt:{event_id}:{kind}:{recipient}{suffix}"
+        enqueue_notification(conn, task_id=task_id, recipient_id=recipient, kind=kind,
+                             content=_msg(task, line), link=link, dedup_key=dedup, now=now)
+
+    if action == "create":
+        send(task["reviewer_id"], "assign_todo", "新事项已派发，请指定经办人。")
+        for hid in get_helper_dept_ids(conn, task_id):
+            rv = resolve_reviewer(conn, hid)
+            if rv and rv["userid"] != task["reviewer_id"]:
+                send(rv["userid"], "helper_notice", "协办事项已派发，请知悉并配合落实。")
+    elif action == "assign":
+        send(task["assignee_id"], "assigned", "已指派您为经办人，请按期填报进度。")
+    elif action == "transfer":
+        send(task["assignee_id"], "assigned", f"事项经办人已调整为 {new_assignee}，请按期填报进度。")
+    elif action == "report":
+        send(task["reviewer_id"], "progress_todo", f"{actor_name} 已填报工作进度，请确认。")
+    elif action == "confirm_progress":
+        send(task["assignee_id"], "progress_confirmed", f"{actor_name} 已确认进度，请继续推进。")
+    elif action == "submit_close":
+        send(task["reviewer_id"], "dept_review_todo", f"{actor_name} 已提交闭环申请及证明附件，请审核。")
+    elif action == "approve_dept":
+        for aid in admin_ids:
+            send(aid, "final_review_todo", f"{actor_name} 已完成部门审核，请复核销号。")
+    elif action == "approve_final":
+        send(task["assignee_id"], "closed_notice", "已复核通过并正式销号。")
+        send(task["reviewer_id"], "closed_notice", "已复核通过并正式销号。")
+    elif action == "reject":
+        excerpt = note if len(note) <= 80 else note[:80] + "…"
+        send(task["assignee_id"], "rejected", f"闭环材料被退回：{excerpt}。请补充后重新提交。")
+
+
+def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
+                notify: bool = True) -> dict:
+    """战略经营部建单：服务端生成编号并确定审核人，默认进入 pending_assign。"""
+    now = now or now_bj()
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
+
+    title = _clean_text(data.get("title"), "事项标题", max_len=120)
+    description = _clean_text(data.get("description"), "事项描述", required=False, max_len=2000)
+    source = _clean_text(data.get("source"), "事项来源/依据", max_len=200)
+    occurred_on = _parse_date_field(data.get("occurred_on"), "事项产生时间")
+    due_on = _parse_date_field(data.get("due_on"), "截止日期")
+    if due_on < occurred_on:
+        raise AppError(422, "VALIDATION_ERROR", "截止日期不能早于事项产生时间")
+
+    try:
+        type_id = int(data.get("type_id"))
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "请选择事项类型")
+    ttype = conn.execute("SELECT * FROM task_types WHERE id = ?", (type_id,)).fetchone()
+    if not ttype or not ttype["active"]:
+        raise AppError(422, "VALIDATION_ERROR", "事项类型不存在或已停用")
+
+    source_file_id = data.get("source_file_id")
+    if source_file_id not in (None, ""):
+        try:
+            source_file_id = int(source_file_id)
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "来源纪要文件无效")
+        f = conn.execute("SELECT * FROM files WHERE id = ?", (source_file_id,)).fetchone()
+        if not f or f["purpose"] != "minutes":
+            raise AppError(422, "VALIDATION_ERROR", "来源纪要文件无效")
+    else:
+        source_file_id = None
+
+    try:
+        owner_dept_id = int(data.get("owner_dept_id"))
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "请选择主办部门")
+    owner = conn.execute("SELECT * FROM departments WHERE dept_id = ? AND active = 1", (owner_dept_id,)).fetchone()
+    if not owner or owner_dept_id == ROOT_DEPT_ID:
+        raise AppError(422, "VALIDATION_ERROR", "主办部门不存在或不可选")
+
+    helper_raw = data.get("helper_dept_ids") or []
+    if not isinstance(helper_raw, (list, tuple)):
+        raise AppError(422, "VALIDATION_ERROR", "协办部门格式不正确")
+    helper_ids: list[int] = []
+    for h in helper_raw:
+        try:
+            hid = int(h)
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "协办部门格式不正确")
+        if hid not in helper_ids:
+            helper_ids.append(hid)
+    for hid in helper_ids:
+        if hid == owner_dept_id:
+            raise AppError(422, "VALIDATION_ERROR", "协办部门不能与主办部门相同")
+        hd = conn.execute("SELECT * FROM departments WHERE dept_id = ? AND active = 1", (hid,)).fetchone()
+        if not hd or hid == ROOT_DEPT_ID:
+            raise AppError(422, "VALIDATION_ERROR", "协办部门不存在或不可选")
+
+    reviewer = resolve_reviewer(conn, owner_dept_id)
+    if not reviewer:
+        raise AppError(
+            422, "REVIEWER_UNRESOLVED",
+            f"主办部门「{owner['name']}」负责人缺失或不唯一，请先在“配置”中指定审核人后再派发",
+        )
+
+    with db.tx(conn):
+        code = _next_task_code(conn, now.date())
+        cur = conn.execute(
+            """INSERT INTO tasks (code, title, description, type_id, source, source_file_id,
+                                  occurred_on, due_on, owner_dept_id, reviewer_id, assignee_id,
+                                  stage, created_by, created_at, closed_at, version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_assign', ?, ?, NULL, 1)""",
+            (code, title, description, type_id, source, source_file_id, occurred_on.isoformat(),
+             due_on.isoformat(), owner_dept_id, reviewer["userid"], actor_id, to_iso(now)),
+        )
+        task_id = int(cur.lastrowid)
+        for hid in helper_ids:
+            conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
+        ev_note = f"建单并派发至{owner['name']}，审核人：{reviewer['name']}"
+        event_id = _insert_event(conn, task_id, "create", actor_id, ev_note, None, "pending_assign", now)
+        if notify:
+            _notify_for_event(conn, task_id, event_id, "create", actor["name"], now)
+    return {
+        "id": task_id, "code": code, "stage": "pending_assign",
+        "reviewer_id": reviewer["userid"], "reviewer_name": reviewer["name"],
+        "version": 1, "created_at": to_iso(now),
+    }
+
+
+def _validate_proof_files(conn, task_id: int, actor_id: str, file_ids) -> list[int]:
+    if not isinstance(file_ids, (list, tuple)) or not file_ids:
+        raise AppError(422, "VALIDATION_ERROR", "申请闭环必须上传至少一份证明附件")
+    out: list[int] = []
+    for fid in file_ids:
+        try:
+            fid = int(fid)
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "证明附件参数不正确")
+        if fid in out:
+            continue
+        f = conn.execute("SELECT * FROM files WHERE id = ?", (fid,)).fetchone()
+        if not f or f["purpose"] != "proof":
+            raise AppError(422, "INVALID_ATTACHMENT", "证明附件无效")
+        if f["task_id"] != task_id or f["uploader_id"] != actor_id:
+            raise AppError(422, "INVALID_ATTACHMENT", "证明附件不属于本次事项或非本人上传")
+        used = conn.execute("SELECT 1 FROM event_files WHERE file_id = ? LIMIT 1", (fid,)).fetchone()
+        if used:
+            raise AppError(422, "INVALID_ATTACHMENT", "该附件已用于其他提交，请重新上传")
+        out.append(fid)
+    return out
+
+
+def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
+                 note: str | None = None, assignee_id: str | None = None,
+                 file_ids=None, now: datetime | None = None, notify: bool = True) -> dict:
+    """执行事项动作：校验身份、阶段、version、字段与附件归属后原子更新。"""
+    now = now or now_bj()
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if action not in ACTION_LABELS or action in ("create",):
+        raise AppError(422, "VALIDATION_ERROR", f"未知操作：{action}")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise AppError(422, "VALIDATION_ERROR", "version 必须为整数")
+
+    with db.tx(conn):
+        task = _fetch_task_row(conn, task_id)
+        if not task:
+            raise AppError(404, "TASK_NOT_FOUND", "事项不存在")
+        stage = task["stage"]
+
+        # 1) 人员范围（先判身份，避免向无关人员泄露阶段信息）
+        if not _actor_role_ok(actor, task, action):
+            raise AppError(403, "FORBIDDEN", ROLE_FORBIDDEN_MSG[action])
+
+        # 2) 阶段
+        stage_ok = {
+            "assign": stage == "pending_assign",
+            "report": stage == "working",
+            "confirm_progress": stage == "progress_review",
+            "submit_close": stage == "working",
+            "approve_dept": stage == "dept_review",
+            "approve_final": stage == "final_review",
+            "reject": stage in ("progress_review", "dept_review", "final_review"),
+            "transfer": stage != "closed" and can_transfer_task(task),
+        }[action]
+        if not stage_ok:
+            if action == "transfer":
+                raise AppError(409, "STAGE_CONFLICT", "该事项当前不满足转交条件（仅未销号且经办人已停用时可转交）")
+            raise AppError(409, "STAGE_CONFLICT",
+                           f"当前阶段「{STAGE_LABELS[stage]}」不能执行「{ACTION_LABELS[action]}」")
+
+        # reject 在待审阶段的精确审核人校验
+        if action == "reject":
+            if stage in ("progress_review", "dept_review") and task["reviewer_id"] != actor_id:
+                raise AppError(403, "FORBIDDEN", "仅当前环节审核人可退回")
+            if stage == "final_review" and not actor["is_admin"]:
+                raise AppError(403, "FORBIDDEN", "仅战略经营部可复核退回")
+
+        # 3) version
+        if task["version"] != version:
+            raise AppError(409, "VERSION_CONFLICT", "事项已更新，请刷新后重试")
+
+        # 4) 字段与附件归属
+        new_stage = stage
+        updates: dict = {}
+        ev_note = ""
+        link_files: list[int] = []
+        if action == "assign":
+            if not assignee_id or not isinstance(assignee_id, str):
+                raise AppError(422, "VALIDATION_ERROR", "请选择经办人")
+            target = get_user(conn, assignee_id)
+            if not target or not target["active"]:
+                raise AppError(422, "VALIDATION_ERROR", "经办人不存在或已停用")
+            ok = conn.execute("SELECT 1 FROM memberships WHERE userid = ? AND dept_id = ?",
+                              (assignee_id, task["owner_dept_id"])).fetchone()
+            if not ok:
+                raise AppError(422, "VALIDATION_ERROR", "经办人须为主办部门在职成员")
+            new_stage = "working"
+            updates["assignee_id"] = assignee_id
+            ev_note = f"指派 {target['name']} 为经办人"
+            new_assignee_name = target["name"]
+        elif action == "report":
+            ev_note = _clean_text(note, "进度说明", max_len=2000)
+            new_stage = "progress_review"
+        elif action == "confirm_progress":
+            ev_note = _clean_text(note, "确认意见", required=False, max_len=1000)
+            new_stage = "working"
+        elif action == "submit_close":
+            ev_note = _clean_text(note, "完成说明", max_len=2000)
+            link_files = _validate_proof_files(conn, task_id, actor_id, file_ids)
+            new_stage = "dept_review"
+        elif action == "approve_dept":
+            ev_note = _clean_text(note, "审核意见", required=False, max_len=1000)
+            new_stage = "final_review"
+        elif action == "approve_final":
+            ev_note = _clean_text(note, "复核意见", required=False, max_len=1000)
+            new_stage = "closed"
+            updates["closed_at"] = to_iso(now)
+        elif action == "reject":
+            ev_note = _clean_text(note, "退回原因", max_len=1000)
+            new_stage = "working"
+        elif action == "transfer":
+            if not assignee_id or not isinstance(assignee_id, str):
+                raise AppError(422, "VALIDATION_ERROR", "请选择接收的经办人")
+            target = get_user(conn, assignee_id)
+            if not target or not target["active"]:
+                raise AppError(422, "VALIDATION_ERROR", "经办人不存在或已停用")
+            ok = conn.execute("SELECT 1 FROM memberships WHERE userid = ? AND dept_id = ?",
+                              (assignee_id, task["owner_dept_id"])).fetchone()
+            if not ok:
+                raise AppError(422, "VALIDATION_ERROR", "接收人须为主办部门在职成员")
+            old_name = task.get("assignee_name") or task["assignee_id"]
+            updates["assignee_id"] = assignee_id
+            ev_note = f"由 {old_name} 转交至 {target['name']}"
+            new_assignee_name = target["name"]
+
+        new_version = task["version"] + 1
+        set_parts = ["stage = ?", "version = ?"]
+        vals: list = [new_stage, new_version]
+        for k, v in updates.items():
+            set_parts.append(f"{k} = ?")
+            vals.append(v)
+        vals.append(task_id)
+        conn.execute(f"UPDATE tasks SET {', '.join(set_parts)} WHERE id = ?", vals)
+
+        event_id = _insert_event(conn, task_id, action, actor_id, ev_note, stage, new_stage, now)
+        for fid in link_files:
+            conn.execute("INSERT INTO event_files (event_id, file_id) VALUES (?, ?)", (event_id, fid))
+
+        if action == "approve_final":
+            # 销号即停：取消该事项尚未发出的各类提醒
+            conn.execute(
+                """UPDATE notifications SET status = 'cancelled', last_error = 'task_closed'
+                   WHERE task_id = ? AND status IN ('pending', 'failed') AND kind LIKE 'remind_%'""",
+                (task_id,),
+            )
+        if notify:
+            _notify_for_event(conn, task_id, event_id, action, actor["name"], now, note=ev_note,
+                              new_assignee=(new_assignee_name if action in ("assign", "transfer") else None))
+
+    return {"id": task_id, "stage": new_stage, "version": new_version,
+            "closed_at": updates.get("closed_at")}
+
+
+# ---------------------------------------------------------------------------
+# 首页数据（待我处理 / 我经手的 / 已办结 + 近期截止 + 退回提醒）
+# ---------------------------------------------------------------------------
+
+def _due_filter_ok(task: dict, due_filter: str | None, today: date) -> bool:
+    if not due_filter or due_filter == "all":
+        return True
+    due = date.fromisoformat(task["due_on"])
+    delta = (due - today).days
+    if due_filter == "overdue":
+        return task["stage"] != "closed" and delta < 0
+    if due_filter == "today":
+        return delta == 0
+    if due_filter == "3d":
+        return 0 <= delta <= 3
+    if due_filter == "7d":
+        return 0 <= delta <= 7
+    if due_filter == "month":
+        return due.year == today.year and due.month == today.month
+    return True
+
+
+def home_data(conn, user: dict, *, today: date | None = None, type_id: int | None = None,
+              dept_id: int | None = None, due_filter: str | None = None) -> dict:
+    today = today or today_bj()
+    rel_sql, rel_params = related_clause(conn, user)
+    rows = conn.execute(_TASK_SELECT + " WHERE " + rel_sql +
+                        " ORDER BY CASE WHEN t.stage = 'closed' THEN 1 ELSE 0 END, t.due_on ASC, t.id ASC",
+                        rel_params).fetchall()
+    tasks = [dict(r) for r in rows]
+    ids = [t["id"] for t in tasks]
+    helpers = _helpers_map(conn, ids)
+    last_events = _last_events_map(conn, ids)
+    decorated = [decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today) for t in tasks]
+    todo_all, related_all, closed_all = [], [], []
+    for d in decorated:
+        if d["stage"] == "closed":
+            closed_all.append(d)
+        elif any(a in d["allowed_actions"] for a in
+                 ("assign", "report", "submit_close", "confirm_progress", "approve_dept", "approve_final", "reject")):
+            todo_all.append(d)
+        else:
+            related_all.append(d)
+    # 退回提醒：最新事件为退回且尚未销号的相关事项
+    reject_ids = [tid for tid in ids
+                  if last_events.get(tid, {}).get("action") == "reject"]
+    # 近期截止：本人经办或本人审核、未销号、7 天内到期（含今天）
+    upcoming = []
+    for d in decorated:
+        if d["stage"] == "closed":
+            continue
+        if d["assignee_id"] != user["userid"] and d["reviewer_id"] != user["userid"]:
+            continue
+        delta = (date.fromisoformat(d["due_on"]) - today).days
+        if 0 <= delta <= 7:
+            upcoming.append(d)
+    upcoming.sort(key=lambda x: (x["due_on"], x["id"]))
+    upcoming = upcoming[:6]
+    rejects = []
+    for d in decorated:
+        if d["id"] in reject_ids and d["stage"] != "closed":
+            le = last_events[d["id"]]
+            rejects.append({
+                "id": d["id"], "title": d["title"], "code": d["code"],
+                "note": le["note"], "actor_name": le["actor_name"],
+                "time_text": le["created_at"][5:16].replace("T", " "),
+                "href": f"/tasks/{d['id']}/fill" if d["assignee_id"] == user["userid"] else f"/tasks/{d['id']}",
+                "action_label": "去补充" if d["assignee_id"] == user["userid"] else "查看",
+            })
+    rejects.sort(key=lambda r: r["time_text"], reverse=True)
+
+    def apply_filters(items: list[dict]) -> list[dict]:
+        out = []
+        for d in items:
+            if type_id and d["type_id"] != int(type_id):
+                continue
+            if dept_id and d["owner_dept_id"] != int(dept_id):
+                continue
+            if not _due_filter_ok(d, due_filter, today):
+                continue
+            out.append(d)
+        return out
+
+    # 排序：待办逾期优先，再按截止日升序；其余按截止日升序；已办结按销号时间倒序
+    todo_all.sort(key=lambda d: (0 if d["is_overdue"] else 1, d["due_on"], d["id"]))
+    related_all.sort(key=lambda d: (d["due_on"], d["id"]))
+    closed_all.sort(key=lambda d: (d.get("closed_at") or "", d["id"]), reverse=True)
+
+    # 横幅摘要（真实数据）
+    n_todo = len(todo_all)
+    n_overdue = sum(1 for d in todo_all if d["is_overdue"])
+    if n_todo == 0:
+        if related_all:
+            summary = f"当前没有待你处理的事项，{len(related_all)} 项正由他人办理中。"
+        else:
+            summary = "当前没有待你处理的事项。"
+    else:
+        summary = f"今天要办 {n_todo} 项"
+        if n_overdue:
+            summary += f"，其中 {n_overdue} 项已逾期"
+        upcoming_due = [d["due_on"] for d in todo_all if not d["is_overdue"]]
+        if upcoming_due:
+            summary += f"，最近一项 {md(date.fromisoformat(min(upcoming_due)))} 截止。"
+        else:
+            summary += "，均已逾期，请尽快办理。"
+    return {
+        "today": today,
+        "todo": apply_filters(todo_all),
+        "related": apply_filters(related_all),
+        "closed": apply_filters(closed_all),
+        "counts": {"todo": len(todo_all), "related": len(related_all), "closed": len(closed_all)},
+        "summary": summary,
+        "upcoming": upcoming,
+        "rejects": rejects[:5],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 统计口径
+# ---------------------------------------------------------------------------
+
+def _rate_text(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}%"
+
+
+def _empty_acc() -> dict:
+    return {"tasks": 0, "expired": 0, "closed": 0, "on_time": 0, "closed_any": 0}
+
+
+def _acc_task(acc: dict, t: dict, as_of: date) -> None:
+    due = date.fromisoformat(t["due_on"])
+    closed_date = iso_to_date(t["closed_at"]) if t["stage"] == "closed" and t.get("closed_at") else None
+    acc["tasks"] += 1
+    if closed_date is not None and closed_date <= as_of:
+        acc["closed_any"] += 1
+    expired = due <= as_of
+    if expired:
+        acc["expired"] += 1
+        if closed_date is not None and closed_date <= as_of:
+            acc["closed"] += 1
+            if closed_date <= due:
+                acc["on_time"] += 1
+
+
+def _acc_finalize(acc: dict) -> dict:
+    e, c, o = acc["expired"], acc["closed"], acc["on_time"]
+    close_rate = round(c * 100.0 / e, 1) if e else None
+    on_time_rate = round(o * 100.0 / e, 1) if e else None
+    return {
+        **acc,
+        "overdue_closed": c - o,
+        "overdue_open": e - c,
+        "not_due": acc["tasks"] - e,
+        "closed_all": acc["closed_any"],
+        "in_progress": acc["tasks"] - acc["closed_any"],
+        "close_rate": close_rate,
+        "close_rate_text": _rate_text(close_rate),
+        "on_time_rate": on_time_rate,
+        "on_time_rate_text": _rate_text(on_time_rate),
+    }
+
+
+def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = None,
+                  type_id: int | None = None, restrict_dept_ids: list[int] | None = None) -> dict:
+    """统计口径：
+    - 分母 = 统计日（as_of）已到期事项（due_on <= as_of）
+    - 闭环数 = 其中在统计日前已复核销号（closed_on <= as_of）的事项
+    - 按时数 = 其中销号日 <= 截止日（截止日当天仍算按期）的事项
+    - 闭环率 = 闭环数 / 到期数；如期闭环率 = 按时数 / 到期数；分母为零显示 "—"
+    - 部门统计按主办部门归属，协办不重复计数
+    """
+    if isinstance(as_of, str) and as_of:
+        as_of_date = date.fromisoformat(as_of)
+    elif isinstance(as_of, date):
+        as_of_date = as_of
+    else:
+        as_of_date = today_bj()
+
+    where = ["1=1"]
+    params: list = []
+    if dept_id:
+        where.append("t.owner_dept_id = ?")
+        params.append(int(dept_id))
+    if type_id:
+        where.append("t.type_id = ?")
+        params.append(int(type_id))
+    if restrict_dept_ids is not None:
+        if restrict_dept_ids:
+            where.append(f"t.owner_dept_id IN ({','.join('?' * len(restrict_dept_ids))})")
+            params.extend(restrict_dept_ids)
+        else:
+            where.append("1=0")
+    rows = conn.execute(
+        """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
+                  d.name AS dept_name, d.sort AS dept_sort, tt.name AS type_name
+           FROM tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
+           JOIN task_types tt ON tt.id = t.type_id
+           WHERE """ + " AND ".join(where),
+        params,
+    ).fetchall()
+    totals = _empty_acc()
+    by_dept: dict[int, dict] = {}
+    by_type: dict[int, dict] = {}
+    status_counts = {"open": 0, "overdue_open": 0, "on_time_closed": 0, "late_closed": 0}
+    for r in rows:
+        t = dict(r)
+        _acc_task(totals, t, as_of_date)
+        acc_d = by_dept.setdefault(t["owner_dept_id"], {
+            "dept_id": t["owner_dept_id"], "dept_name": t["dept_name"], "sort": t["dept_sort"],
+            **_empty_acc()})
+        _acc_task(acc_d, t, as_of_date)
+        acc_t = by_type.setdefault(t["type_id"], {
+            "type_id": t["type_id"], "type_name": t["type_name"], **_empty_acc()})
+        _acc_task(acc_t, t, as_of_date)
+        # 统计日视角的展示状态
+        due = date.fromisoformat(t["due_on"])
+        closed_date = iso_to_date(t["closed_at"]) if t["stage"] == "closed" and t.get("closed_at") else None
+        closed_by = closed_date is not None and closed_date <= as_of_date
+        if closed_by:
+            status_counts["on_time_closed" if closed_date <= due else "late_closed"] += 1
+        elif due < as_of_date:
+            status_counts["overdue_open"] += 1
+        else:
+            status_counts["open"] += 1
+
+    dept_list = []
+    for acc in by_dept.values():
+        fin = _acc_finalize(acc)
+        fin["name"] = fin.pop("dept_name")
+        dept_list.append(fin)
+    dept_list.sort(key=lambda x: (-x["expired"], -x["tasks"], x["sort"], x["dept_id"]))
+
+    type_list = []
+    for acc in sorted(by_type.values(), key=lambda x: x["type_id"]):
+        fin = _acc_finalize(acc)
+        fin["name"] = fin.pop("type_name")
+        type_list.append(fin)
+
+    return {
+        "as_of": as_of_date.isoformat(),
+        "scope": {"dept_id": dept_id, "type_id": type_id},
+        "totals": _acc_finalize(totals),
+        "by_dept": dept_list,
+        "by_type": type_list,
+        "status_counts": status_counts,
+        "status_labels": DISPLAY_STATUS_LABELS,
+    }
+
+
+def stats_banner_summary(stats: dict) -> str:
+    t = stats["totals"]
+    return (f"统计日 {stats['as_of']} · 已到期 {t['expired']} 项 · 闭环率 {t['close_rate_text']}"
+            f" · 如期闭环率 {t['on_time_rate_text']}")
+
+
+# ---------------------------------------------------------------------------
+# 事项类型与提醒规则
+# ---------------------------------------------------------------------------
+
+def validate_reminder(raw) -> dict:
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raw = {}
+        else:
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                raise AppError(422, "VALIDATION_ERROR", "提醒规则必须是合法的 JSON")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise AppError(422, "VALIDATION_ERROR", "提醒规则格式不正确")
+    period = raw.get("period")
+    if period not in ("weekly", "monthly", "interval"):
+        raise AppError(422, "VALIDATION_ERROR", "提醒周期 period 仅支持 weekly / monthly / interval")
+    time_text = str(raw.get("time", "09:00"))
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_text):
+        raise AppError(422, "VALIDATION_ERROR", "提醒时间 time 格式应为 HH:MM")
+    out = {"period": period, "time": time_text}
+    if period == "weekly":
+        try:
+            weekday = int(raw.get("weekday"))
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "周度提醒需设置 weekday（1-7，周一为 1）")
+        if not 1 <= weekday <= 7:
+            raise AppError(422, "VALIDATION_ERROR", "weekday 取值范围为 1-7（周一为 1）")
+        out["weekday"] = weekday
+    elif period == "monthly":
+        try:
+            day = int(raw.get("day"))
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "月度提醒需设置 day（1-28）")
+        if not 1 <= day <= 28:
+            raise AppError(422, "VALIDATION_ERROR", "月度提醒日期 day 取值范围为 1-28")
+        out["day"] = day
+    else:
+        try:
+            every = int(raw.get("every_days"))
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "自定义周期需设置 every_days（间隔天数）")
+        if not 1 <= every <= 365:
+            raise AppError(422, "VALIDATION_ERROR", "间隔天数 every_days 取值范围为 1-365")
+        out["every_days"] = every
+    try:
+        lead_days = int(raw.get("lead_days", 3))
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "提前预警天数 lead_days 必须为整数")
+    if not 0 <= lead_days <= 60:
+        raise AppError(422, "VALIDATION_ERROR", "提前预警天数 lead_days 取值范围为 0-60")
+    try:
+        overdue_every = int(raw.get("overdue_every_days", 1))
+    except (TypeError, ValueError):
+        raise AppError(422, "VALIDATION_ERROR", "逾期提醒间隔 overdue_every_days 必须为整数")
+    if not 1 <= overdue_every <= 90:
+        raise AppError(422, "VALIDATION_ERROR", "逾期提醒间隔 overdue_every_days 取值范围为 1-90")
+    out["lead_days"] = lead_days
+    out["overdue_every_days"] = overdue_every
+    return out
+
+
+def reminder_text(rule: dict) -> str:
+    if rule.get("period") == "weekly":
+        wd = ["一", "二", "三", "四", "五", "六", "日"][int(rule.get("weekday", 1)) - 1]
+        base = f"每周{wd} {rule.get('time', '09:00')}"
+    elif rule.get("period") == "monthly":
+        base = f"每月 {rule.get('day', 1)} 日 {rule.get('time', '09:00')}"
+    elif rule.get("period") == "interval":
+        base = f"每 {rule.get('every_days', 7)} 天 {rule.get('time', '09:00')}"
+    else:
+        base = "未配置"
+    lead = int(rule.get("lead_days", 3) or 0)
+    overdue_every = int(rule.get("overdue_every_days", 1) or 1)
+    return f"{base} · 提前 {lead} 天预警 · 逾期每 {overdue_every} 天提醒"
+
+
+def task_type_to_dict(row) -> dict:
+    rule = reminder_rule(dict(row))
+    try:
+        normalized = validate_reminder(rule)
+    except AppError:
+        normalized = rule
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "reminder_json": normalized,
+        "reminder_text": reminder_text(normalized),
+        "active": bool(row["active"]),
+    }
+
+
+def list_task_types(conn) -> list[dict]:
+    rows = conn.execute("SELECT * FROM task_types ORDER BY id").fetchall()
+    return [task_type_to_dict(r) for r in rows]
+
+
+def create_task_type(conn, actor_id: str, data: dict) -> dict:
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可配置事项类型")
+    name = _clean_text(data.get("name"), "类型名称", max_len=30)
+    rule = validate_reminder(data.get("reminder_json"))
+    active = 1 if data.get("active", True) else 0
+    with db.tx(conn):
+        dup = conn.execute("SELECT 1 FROM task_types WHERE name = ?", (name,)).fetchone()
+        if dup:
+            raise AppError(422, "VALIDATION_ERROR", "类型名称已存在")
+        cur = conn.execute(
+            "INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, ?)",
+            (name, json.dumps(rule, ensure_ascii=False), active),
+        )
+        row = conn.execute("SELECT * FROM task_types WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return task_type_to_dict(row)
+
+
+def update_task_type(conn, actor_id: str, type_id: int, data: dict) -> dict:
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可配置事项类型")
+    with db.tx(conn):
+        row = conn.execute("SELECT * FROM task_types WHERE id = ?", (type_id,)).fetchone()
+        if not row:
+            raise AppError(404, "NOT_FOUND", "事项类型不存在")
+        name = row["name"]
+        if "name" in data and data["name"] is not None:
+            name = _clean_text(data["name"], "类型名称", max_len=30)
+            dup = conn.execute("SELECT 1 FROM task_types WHERE name = ? AND id != ?", (name, type_id)).fetchone()
+            if dup:
+                raise AppError(422, "VALIDATION_ERROR", "类型名称已存在")
+        rule_json = row["reminder_json"]
+        if "reminder_json" in data and data["reminder_json"] is not None:
+            rule = validate_reminder(data["reminder_json"])
+            rule_json = json.dumps(rule, ensure_ascii=False)
+        active = row["active"]
+        if "active" in data and data["active"] is not None:
+            active = 1 if data["active"] else 0
+        conn.execute("UPDATE task_types SET name = ?, reminder_json = ?, active = ? WHERE id = ?",
+                     (name, rule_json, active, type_id))
+        row = conn.execute("SELECT * FROM task_types WHERE id = ?", (type_id,)).fetchone()
+    return task_type_to_dict(row)
+
+
+# ---------------------------------------------------------------------------
+# 角色授权
+# ---------------------------------------------------------------------------
+
+def set_user_roles(conn, actor_id: str, target_userid: str, data: dict) -> dict:
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可授权角色")
+    target = get_user(conn, target_userid)
+    if not target:
+        raise AppError(404, "NOT_FOUND", "成员不存在")
+    roles_in = data.get("roles")
+    if not isinstance(roles_in, list):
+        raise AppError(422, "VALIDATION_ERROR", "roles 必须为数组，如 [{\"role\":\"reviewer\",\"scope_dept_id\":12}]")
+    normalized: list[tuple[str, int]] = []
+    for item in roles_in:
+        if not isinstance(item, dict):
+            raise AppError(422, "VALIDATION_ERROR", "角色项格式不正确")
+        role = item.get("role")
+        if role not in ("admin", "exec", "reviewer"):
+            raise AppError(422, "VALIDATION_ERROR", "role 仅支持 admin / exec / reviewer")
+        scope = item.get("scope_dept_id")
+        if role == "reviewer":
+            try:
+                scope_int = int(scope)
+            except (TypeError, ValueError):
+                raise AppError(422, "VALIDATION_ERROR", "指定审核人必须填写 scope_dept_id")
+            d = conn.execute("SELECT 1 FROM departments WHERE dept_id = ? AND active = 1", (scope_int,)).fetchone()
+            if not d or scope_int == ROOT_DEPT_ID:
+                raise AppError(422, "VALIDATION_ERROR", "scope_dept_id 对应的部门不存在")
+            pair = ("reviewer", scope_int)
+        else:
+            if scope not in (None, "", 0, "0"):
+                try:
+                    if int(scope) not in (0,):
+                        raise AppError(422, "VALIDATION_ERROR", "admin / exec 角色的部门范围只能为全公司（0 或留空）")
+                except (TypeError, ValueError):
+                    raise AppError(422, "VALIDATION_ERROR", "部门范围格式不正确")
+            pair = (role, 0)
+        if pair not in normalized:
+            normalized.append(pair)
+    with db.tx(conn):
+        if any(r == "admin" for r, _ in normalized) is False:
+            other = conn.execute(
+                "SELECT COUNT(*) AS c FROM roles r JOIN users u ON u.userid = r.userid WHERE r.role = 'admin' AND r.userid != ? AND u.active = 1",
+                (target_userid,),
+            ).fetchone()["c"]
+            was_admin = conn.execute(
+                "SELECT 1 FROM roles WHERE userid = ? AND role = 'admin'", (target_userid,)
+            ).fetchone()
+            if was_admin and other == 0:
+                raise AppError(422, "VALIDATION_ERROR", "至少保留一名战略经营部管理员")
+        conn.execute("DELETE FROM roles WHERE userid = ?", (target_userid,))
+        for role, scope in normalized:
+            conn.execute("INSERT INTO roles (userid, role, scope_dept_id) VALUES (?, ?, ?)", (target_userid, role, scope))
+    return {
+        "userid": target_userid,
+        "roles": [{"role": r, "scope_dept_id": (s if r == "reviewer" else None)} for r, s in normalized],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 附件上传与下载鉴权
+# ---------------------------------------------------------------------------
+
+_SAFE_EXT_RE = re.compile(r"[^A-Za-z0-9.]")
+
+
+def _safe_filename(filename: str) -> str:
+    raw = (filename or "").replace("\\", "/").split("/")[-1].strip()
+    raw = re.sub(r"[\x00-\x1f]", "", raw) or "未命名文件"
+    if len(raw) > 120:
+        stem, dot, ext = raw.rpartition(".")
+        raw = (stem[: 120 - len(ext) - 1] + dot + ext) if dot and len(ext) <= 10 else raw[:120]
+    return raw
+
+
+def create_file(conn, uploader_id: str, filename: str, content: bytes, purpose: str,
+                task_id: int | str | None = None, content_type: str = "",
+                now: datetime | None = None) -> dict:
+    now = now or now_bj()
+    actor = user_context(conn, uploader_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if purpose not in ("minutes", "proof"):
+        raise AppError(422, "VALIDATION_ERROR", "purpose 仅支持 minutes 或 proof")
+    name = _safe_filename(filename)
+    ext = ("." + name.rsplit(".", 1)[1].lower()) if "." in name else ""
+    if ext not in config.ALLOWED_UPLOAD_EXTS:
+        raise AppError(422, "VALIDATION_ERROR", "不支持的文件类型，请上传 PDF、Word、Excel、图片或文本文件")
+    if not content:
+        raise AppError(422, "VALIDATION_ERROR", "文件内容为空")
+    if len(content) > config.MAX_UPLOAD_BYTES:
+        raise AppError(413, "FILE_TOO_LARGE", f"单个文件不能超过 {config.MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
+
+    task_id_int: int | None = None
+    if purpose == "minutes":
+        if not actor["is_admin"]:
+            raise AppError(403, "FORBIDDEN", "仅战略经营部可上传会议纪要")
+    else:
+        try:
+            task_id_int = int(task_id)
+        except (TypeError, ValueError):
+            raise AppError(422, "VALIDATION_ERROR", "上传证明附件必须提供 task_id")
+        task = _fetch_task_row(conn, task_id_int)
+        if not task:
+            raise AppError(404, "TASK_NOT_FOUND", "事项不存在")
+        if task["assignee_id"] != uploader_id:
+            raise AppError(403, "FORBIDDEN", "仅经办人可上传证明附件")
+        if task["stage"] != "working":
+            raise AppError(409, "STAGE_CONFLICT", "当前阶段无需上传证明附件")
+
+    storage_key = db.save_upload_bytes(content, name)
+    with db.tx(conn):
+        cur = conn.execute(
+            """INSERT INTO files (storage_key, name, uploader_id, purpose, task_id, size, content_type, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (storage_key, name, uploader_id, purpose, task_id_int, len(content), content_type or "", to_iso(now)),
+        )
+        file_id = int(cur.lastrowid)
+    return {"file_id": file_id, "name": name, "size": len(content)}
+
+
+def get_file_for_user(conn, user: dict, file_id: int) -> dict:
+    row = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        raise AppError(404, "FILE_NOT_FOUND", "文件不存在")
+    f = dict(row)
+    if not _can_access_file(conn, user, f):
+        raise AppError(403, "FORBIDDEN", "你没有权限访问该文件")
+    path = db.stored_file_path(f["storage_key"])
+    if not path:
+        raise AppError(404, "FILE_NOT_FOUND", "文件已丢失")
+    f["path"] = str(path)
+    return f
+
+
+def _can_access_file(conn, user: dict, f: dict) -> bool:
+    if user["is_admin"]:
+        return True
+    if f["uploader_id"] == user["userid"]:
+        return True
+    task_ids: set[int] = set()
+    if f.get("task_id"):
+        task_ids.add(int(f["task_id"]))
+    if f["purpose"] == "proof":
+        rows = conn.execute(
+            "SELECT DISTINCT e.task_id FROM event_files ef JOIN events e ON e.id = ef.event_id WHERE ef.file_id = ?",
+            (f["id"],),
+        ).fetchall()
+        task_ids.update(r["task_id"] for r in rows)
+    else:
+        rows = conn.execute("SELECT id FROM tasks WHERE source_file_id = ?", (f["id"],)).fetchall()
+        task_ids.update(r["id"] for r in rows)
+    for tid in task_ids:
+        task = _fetch_task_row(conn, tid)
+        if task and can_view_task(conn, user, task):
+            return True
+    return False
