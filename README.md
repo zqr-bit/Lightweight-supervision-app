@@ -104,7 +104,7 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 ## 6. 测试与验收
 
 ```bash
-python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管高管与纪要字段别名
+python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管高管、纪要字段别名与体验路径
 ```
 
 | 测试文件 | 覆盖内容 |
@@ -118,6 +118,7 @@ python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管�
 | `tests/test_minutes.py` | 纪要提取规则（周度 / 月度 / PDF / 失败场景） |
 | `tests/test_auth.py` | 模拟登录开关、会话签名与篡改、OAuth state、安全响应头、越权跳转 |
 | `tests/test_api_pages.py` | 各角色页面矩阵、接口建单到销号全流程、版本冲突/阶段冲突、配置与组织接口 |
+| `tests/test_ux_paths.py` | 建单入口、管理员待派发、退回后填报模式、空态提示与退出登录 |
 
 验收截图（24 张，`docs/screenshots/`）：
 

@@ -5,10 +5,23 @@
   <div class="error-code">{{ status_code }}</div>
   <h1 class="error-title">{{ error_message }}</h1>
   <p class="error-sub">错误代码：{{ error_code }}</p>
+  {% if user and user.is_admin %}
+  <p class="error-sub">
+    {% if pending_assign_count %}
+    仍有 {{ pending_assign_count }} 项待指定经办人。
+    <a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>
+    {% else %}
+    当前没有待指定经办人的事项。
+    {% endif %}
+    也可<a class="text-link" href="/tasks/new">新建督办</a>。
+  </p>
+  {% endif %}
   <div class="error-actions">
     <a class="btn btn-primary" href="/">返回首页</a>
     {% if user %}
     <button type="button" class="btn btn-outline" onclick="history.back()">返回上一页</button>
+    {% if user.is_admin %}<a class="btn btn-outline" href="/tasks/new">新建督办</a>{% endif %}
+    <a class="btn btn-outline" href="/logout">退出登录</a>
     {% else %}
     <a class="btn btn-outline" href="/login">重新登录</a>
     {% endif %}

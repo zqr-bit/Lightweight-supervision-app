@@ -234,16 +234,22 @@ def render(request: Request, name: str, ctx: dict, status_code: int = 200):
 
 def _error_page(request: Request, status_code: int, code: str, message: str,
                 user: dict | None = None):
+    pending_assign = 0
     conn = db.get_conn()
     try:
         if user is None:
             uid = read_session_userid(request)
             if uid:
                 user = workflow.user_context(conn, uid)
+        if user and user.get("is_admin"):
+            pending_assign = workflow.pending_assign_count(conn, user)
     finally:
         conn.close()
     ctx = base_ctx(request, user, active="")
-    ctx.update({"status_code": status_code, "error_code": code, "error_message": message})
+    ctx.update({
+        "status_code": status_code, "error_code": code, "error_message": message,
+        "pending_assign_count": pending_assign,
+    })
     return render(request, "error.html", ctx, status_code=status_code)
 
 
@@ -464,6 +470,8 @@ def page_home(request: Request, conn=Depends(get_conn),
         "f_type": tid, "f_dept": did, "f_due": due_filter,
         "today_text": cn_date(today), "today_iso": today.isoformat(),
         "has_filter": bool(tid or did or due_filter),
+        "pending_assign_count": data["counts"].get("pending_assign", 0),
+        "final_review_count": data["counts"].get("final_review", 0),
     })
     return render(request, "home.html", ctx)
 
@@ -471,13 +479,14 @@ def page_home(request: Request, conn=Depends(get_conn),
 @app.get("/ledger", response_class=HTMLResponse)
 def page_ledger(request: Request, conn=Depends(get_conn),
                 q: str = "", type_id: str = "", dept_id: str = "", bucket: str = "",
-                as_of: str = "", page: str = "1"):
+                as_of: str = "", page: str = "1", stage: str = ""):
     user = page_user(request, conn)
     scope_depts = workflow.stats_scope_depts(conn, user)
     tid, did = _opt_int(type_id), _opt_int(dept_id)
     page_no = max(1, _opt_int(page) or 1)
     as_of_date = _opt_date(as_of) or today_bj()
     bucket = bucket if bucket in workflow.BUCKET_SQL else ""
+    stage = stage if stage in workflow.STAGE_LABELS else ""
     if scope_depts is not None and did is not None and did not in scope_depts:
         raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的事项")
     if scope_depts is not None and not scope_depts:
@@ -485,10 +494,12 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         raise AppError(403, "FORBIDDEN", "你没有权限查看督办台账")
     page_size = 10
     res = workflow.list_tasks(conn, user, dept_id=did, type_id=tid, bucket=bucket or None,
-                              as_of=as_of_date, q=q or None, page=page_no, page_size=page_size)
+                              as_of=as_of_date, q=q or None, page=page_no, page_size=page_size,
+                              stage=stage or None)
     total = res["total"]
     total_pages = max(1, math.ceil(total / page_size))
     base_params = {k: v for k, v in {"q": q, "type_id": tid, "dept_id": did, "bucket": bucket,
+                                     "stage": stage,
                                      "as_of": (as_of_date.isoformat() if bucket else "")}.items() if v not in (None, "")}
 
     def page_url(n: int) -> str:
@@ -498,6 +509,8 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         return "/ledger" + ("?" + urlencode(params) if params else "")
 
     summary = f"共 {total} 项事项"
+    if stage:
+        summary += f" · {workflow.STAGE_LABELS[stage]}"
     if bucket:
         summary += f" · 统计日 {as_of_date.isoformat()} · {workflow.BUCKET_LABELS[bucket]}"
     ctx = base_ctx(request, user, active="ledger", banner_title="督办台账", banner_summary=summary)
@@ -506,12 +519,14 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         "has_prev": page_no > 1, "has_next": page_no < total_pages,
         "prev_url": page_url(page_no - 1), "next_url": page_url(page_no + 1),
         "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
-        "f_q": q, "f_type": tid, "f_dept": did, "f_bucket": bucket,
+        "f_q": q, "f_type": tid, "f_dept": did, "f_bucket": bucket, "f_stage": stage,
         "bucket_options": workflow.BUCKET_LABELS,
+        "stage_options": workflow.STAGE_LABELS,
         "bucket_label": workflow.BUCKET_LABELS.get(bucket, ""),
         "f_as_of": as_of_date.isoformat() if bucket else "",
         "clear_bucket_url": "/ledger" + ("?" + urlencode({k: v for k, v in base_params.items() if k not in ("bucket", "as_of")}) if len(base_params) > 1 else ""),
         "today_iso": today_bj().isoformat(),
+        "pending_assign_count": workflow.pending_assign_count(conn, user),
     })
     return render(request, "ledger.html", ctx)
 
@@ -536,7 +551,7 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
         for p in sorted(config.SAMPLES_DIR.glob("*.txt")):
             samples.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
     today = today_bj()
-    ctx = base_ctx(request, user, active="ledger", banner_title="新建督办事项",
+    ctx = base_ctx(request, user, active="new", banner_title="新建督办事项",
                    banner_summary="上传会议纪要，核对提取结果，选择主协办部门与期限后确认派发。")
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
@@ -565,7 +580,7 @@ def page_task_detail(request: Request, conn=Depends(get_conn), task_id: int = 0)
 
 
 @app.get("/tasks/{task_id}/fill", response_class=HTMLResponse)
-def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, mode: str = "progress"):
+def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, mode: str = ""):
     user = page_user(request, conn)
     task = workflow.get_task_detail(conn, user, task_id)
     if task["stage"] != "working":
@@ -577,7 +592,12 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
         if e["action"] in ("report", "submit_close"):
             last_note = e["note"]
             break
-    fill_mode = "close" if mode == "close" else "progress"
+    if mode == "close":
+        fill_mode = "close"
+    elif mode == "progress":
+        fill_mode = "progress"
+    else:
+        fill_mode = task.get("fill_mode") or "progress"
     ctx = base_ctx(request, user, active="home", banner_title=("申请闭环" if fill_mode == "close" else "填报进度"),
                    banner_summary=f"{task['code']} · {task['title']} · 截止 {task['due_on']}（{task['deadline_text']}）")
     ctx.update({

@@ -23,6 +23,13 @@
       </select>
     </label>
     <label class="filter-field">
+      <span>流程阶段</span>
+      <select class="select" name="stage">
+        <option value="">全部阶段</option>
+        {% for key, label in stage_options.items() %}<option value="{{ key }}"{{ ' selected' if f_stage == key }}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="filter-field">
       <span>统计口径</span>
       <select class="select" name="bucket">
         <option value="">全部事项</option>
@@ -36,6 +43,7 @@
     <div class="filter-actions">
       <button class="btn btn-primary" type="submit">查询</button>
       <a class="btn btn-outline" href="/ledger">重置</a>
+      {% if user.is_admin %}<a class="btn btn-primary" href="/tasks/new">新建督办</a>{% endif %}
     </div>
   </div>
 </form>
@@ -100,7 +108,17 @@
   {% else %}
   <div class="empty">
     <p class="empty-title">没有符合条件的事项</p>
-    <p class="empty-sub">可以尝试放宽筛选条件，或<a class="text-link" href="/ledger">查看全部事项</a>。</p>
+    <p class="empty-sub">
+      可以尝试放宽筛选条件，或<a class="text-link" href="/ledger">查看全部事项</a>。
+      {% if user.is_admin %}
+        {% if pending_assign_count %}
+        仍有 {{ pending_assign_count }} 项待指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发</a>。
+        {% else %}
+        当前没有待指定经办人的事项。
+        {% endif %}
+        也可<a class="text-link" href="/tasks/new">新建督办</a>。
+      {% endif %}
+    </p>
   </div>
   {% endif %}
 </section>
