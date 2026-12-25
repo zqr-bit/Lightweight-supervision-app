@@ -90,17 +90,9 @@ def loads_token(token: str | None, salt: str, max_age: int) -> dict | None:
 def bootstrap_database() -> None:
     """首次启动自动建表；本地开发环境数据为空时写入演示数据。"""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not config.DB_PATH.exists():
-        db.init_db()
+    db.init_db()
     conn = db.get_conn()
     try:
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
-        ).fetchone()
-        if not has_table:
-            conn.close()
-            db.init_db()
-            conn = db.get_conn()
         empty = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] == 0
         if empty and config.DEV_MODE:
             conn.close()
@@ -564,7 +556,11 @@ def page_task_detail(request: Request, conn=Depends(get_conn), task_id: int = 0)
     ctx = base_ctx(request, user, active="home" if not (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]) else "ledger",
                    banner_title=task["title"],
                    banner_summary=f"{task['code']} · {task['type_name']} · 主办 {task['owner_dept_name']} · 截止 {task['due_on']}（{task['deadline_text']}）")
-    ctx.update({"task": task, "events": task["events"]})
+    ctx.update({
+        "task": task, "events": task["events"],
+        "depts": workflow.dept_options(conn),
+        "types": [t for t in workflow.list_task_types(conn) if t["active"]],
+    })
     return render(request, "task_detail.html", ctx)
 
 
@@ -711,7 +707,8 @@ def _config_users(conn) -> list[dict]:
             "userid": u["userid"], "name": u["name"], "position": u["position"], "active": bool(u["active"]),
             "depts": [{"dept_id": m["dept_id"], "name": dept_names.get(m["dept_id"], ""), "is_leader": bool(m["is_leader"])} for m in mems],
             "roles": [{"role": r["role"], "scope_dept_id": r["scope_dept_id"],
-                       "scope_name": dept_names.get(r["scope_dept_id"], "") if r["role"] == "reviewer" else None}
+                       "scope_name": ("全公司" if r["role"] == "exec" and int(r["scope_dept_id"]) == 0
+                                      else dept_names.get(r["scope_dept_id"], "") if r["role"] in ("reviewer", "exec") else None)}
                       for r in roles],
         })
     return out
@@ -738,7 +735,7 @@ def _config_notifications(conn, limit: int = 60) -> list[dict]:
 def _config_transfers(conn, user: dict) -> list[dict]:
     rows = conn.execute(
         workflow._TASK_SELECT +
-        " WHERE t.stage != 'closed' AND ((t.assignee_id IS NOT NULL AND au.active = 0) OR ru.active = 0) ORDER BY t.due_on, t.id"
+        " WHERE t.stage NOT IN ('closed', 'cancelled') AND ((t.assignee_id IS NOT NULL AND au.active = 0) OR ru.active = 0) ORDER BY t.due_on, t.id"
     ).fetchall()
     tasks = [dict(r) for r in rows]
     ids = [t["id"] for t in tasks]
@@ -751,6 +748,7 @@ def _config_transfers(conn, user: dict) -> list[dict]:
         d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
         d["reviewer_inactive"] = not bool(t["reviewer_active"])
         d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["assignee_id"]] if d["assignee_inactive"] else []
+        d["candidate_reviewers"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["reviewer_id"]] if d["reviewer_inactive"] else []
         out.append(d)
     return out
 
@@ -783,6 +781,9 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         "depts": depts,
         "dept_overview": dept_overview,
         "transfers": _config_transfers(conn, user),
+        "syncable_reviewer_count": conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE stage NOT IN ('closed', 'cancelled')"
+        ).fetchone()["c"],
         "notifications": _config_notifications(conn),
         "dev_mode": config.DEV_MODE,
     })
@@ -885,6 +886,19 @@ def api_task_detail(request: Request, task_id: int, conn=Depends(get_conn)):
     return workflow.get_task_detail(conn, user, task_id)
 
 
+@app.patch("/api/v1/tasks/{task_id}")
+def api_amend_task(request: Request, task_id: int, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    version = payload.get("version")
+    res = workflow.apply_action(
+        conn, task_id, user["userid"], action="amend", version=version,
+        note=payload.get("note"), reviewer_id=payload.get("reviewer_id"), payload=payload,
+    )
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return res
+
+
 @app.post("/api/v1/tasks/{task_id}/actions")
 def api_task_action(request: Request, task_id: int, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
@@ -895,7 +909,8 @@ def api_task_action(request: Request, task_id: int, conn=Depends(get_conn), payl
     res = workflow.apply_action(
         conn, task_id, user["userid"], action=action, version=version,
         note=payload.get("note"), assignee_id=payload.get("assignee_id"),
-        file_ids=payload.get("file_ids"),
+        file_ids=payload.get("file_ids"), reviewer_id=payload.get("reviewer_id"),
+        payload=payload,
     )
     if config.DEV_MODE:
         jobs.dispatch_pending(conn)
@@ -957,6 +972,16 @@ def api_jobs_reminders(request: Request, conn=Depends(get_conn)):
     if not user["is_admin"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可触发提醒任务")
     return jobs.run_reminders()
+
+
+@app.post("/api/v1/jobs/sync-reviewers")
+def api_jobs_sync_reviewers(request: Request, conn=Depends(get_conn), payload: dict = Body(default={})):
+    user = api_user(request, conn)
+    dept_id = payload.get("dept_id") if isinstance(payload, dict) else None
+    res = workflow.sync_open_reviewers(conn, user["userid"], dept_id=dept_id)
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return res
 
 
 @app.get("/api/v1/notifications")

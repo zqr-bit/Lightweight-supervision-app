@@ -60,7 +60,7 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 ├─ data/               SQLite 数据库、私有附件、模拟消息日志（不公开，已 .gitignore）
 ├─ samples/            内置示例纪要（周度 / 月度）
 ├─ scripts/take_screenshots.py   Playwright 验收截图脚本（24 张）
-├─ tests/              pytest 自动化测试（77 个用例）
+├─ tests/              pytest 自动化测试（87 个用例）
 └─ docs/               接口文档、待联调清单、screenshots/ 验收截图
 ```
 
@@ -104,12 +104,14 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 ## 6. 测试与验收
 
 ```bash
-python -m pytest -q        # 77 passed
+python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管高管与纪要字段别名
 ```
 
 | 测试文件 | 覆盖内容 |
 | --- | --- |
 | `tests/test_workflow.py` | 状态机流转、退回必填、转交条件、权限与可见范围、审核人解析 |
+| `tests/test_admin_actions.py` | 管理员代派、改派审核人、更正/作废、分管高管、详情提交时间 |
+| `tests/test_schema_migrate.py` | 旧库清洗后补齐外键与 CHECK |
 | `tests/test_stats.py` | 统计口径（到期/闭环/按时/超期/未到期）、as_of 回看、部门归属不重复、可见范围 |
 | `tests/test_reminders.py` | 周期规则校验、去重、失败退避、销号停发、消息通知 |
 | `tests/test_files.py` | 上传类型/大小限制、越权下载、附件归属与复用校验 |

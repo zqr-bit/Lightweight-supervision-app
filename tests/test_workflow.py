@@ -232,9 +232,9 @@ def test_stage_conflict_version_conflict_and_role_checks(conn):
         workflow.apply_action(conn, tid, "liqiang", action="assign", version=1, assignee_id="nobody")
     assert err(ei) == (422, "VALIDATION_ERROR")
 
-    # 非审核人不能指派
+    # 非审核人且非管理员不能指派
     with pytest.raises(workflow.AppError) as ei:
-        workflow.apply_action(conn, tid, "zhangwei", action="assign", version=1, assignee_id="wangfang")
+        workflow.apply_action(conn, tid, "wangfang", action="assign", version=1, assignee_id="chenjie")
     assert err(ei) == (403, "FORBIDDEN")
 
     r = workflow.apply_action(conn, tid, "liqiang", action="assign", version=1, assignee_id="wangfang")

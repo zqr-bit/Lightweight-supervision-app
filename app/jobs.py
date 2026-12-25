@@ -132,7 +132,7 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
     now = now or now_bj()
     admin_ids = workflow.list_active_admins(conn)
     rows = conn.execute(
-        workflow._TASK_SELECT + " WHERE t.stage != 'closed' ORDER BY t.id"
+        workflow._TASK_SELECT + " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.id"
     ).fetchall()
     created = 0
     with db.tx(conn):
@@ -164,8 +164,11 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                     add(rid, "remind_regular", content, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
 
             # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
+            # 待战略经营部复核时，临期/逾期发给在职管理员（可同时保留经办人）
             if task["stage"] == "pending_assign":
                 remind_to = [task["reviewer_id"]]
+            elif task["stage"] == "final_review":
+                remind_to = workflow.unique_nonempty(list(admin_ids) + [task["assignee_id"]])
             else:
                 remind_to = workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
             due = date.fromisoformat(task["due_on"])
@@ -253,10 +256,10 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
             # 发送前复查状态：销号即停
             if n["kind"].startswith("remind_") and n["task_id"]:
                 t = conn.execute("SELECT stage FROM tasks WHERE id = ?", (n["task_id"],)).fetchone()
-                if not t or t["stage"] == "closed":
+                if not t or t["stage"] in ("closed", "cancelled"):
                     conn.execute(
-                        "UPDATE notifications SET status = 'cancelled', last_error = 'task_closed' WHERE id = ?",
-                        (n["id"],),
+                        "UPDATE notifications SET status = 'cancelled', last_error = ? WHERE id = ?",
+                        ("task_cancelled" if t and t["stage"] == "cancelled" else "task_closed", n["id"]),
                     )
                     summary["cancelled"] += 1
                     continue

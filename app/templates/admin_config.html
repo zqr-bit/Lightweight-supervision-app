@@ -110,7 +110,7 @@
 <section class="panel">
   <div class="panel-head">
     <h2 class="panel-title">转交清单</h2>
-    <span class="panel-hint">未销号且经办人已停用的事项需转交 · 共 {{ transfers|length }} 项</span>
+    <span class="panel-hint">经办人或审核人已停用的未办结事项 · 共 {{ transfers|length }} 项</span>
   </div>
   <div class="panel-body">
     {% if transfers %}
@@ -125,7 +125,7 @@
             {% if t.reviewer_inactive %}<span class="tag tag-warn">审核人已停用</span>{% endif %}
           </div>
           {% if t.reviewer_inactive %}
-          <p class="form-hint">审核人已停用：请先在下方“角色权限”中为该部门指定审核人，再核对存量事项的审核人。</p>
+          <p class="form-hint">审核人已停用：请选择主办部门在职成员接任审核人。</p>
           {% endif %}
         </div>
         <div class="transfer-side">
@@ -135,6 +135,13 @@
             {% for m in t.candidate_assignees %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}</option>{% endfor %}
           </select>
           <button type="button" class="btn btn-primary btn-sm" data-transfer-btn="{{ t.id }}" data-version="{{ t.version }}">转交</button>
+          {% endif %}
+          {% if t.reviewer_inactive %}
+          <select class="select" data-reassign-select="{{ t.id }}" aria-label="选择新审核人">
+            <option value="">选择新审核人</option>
+            {% for m in t.candidate_reviewers %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}</option>{% endfor %}
+          </select>
+          <button type="button" class="btn btn-primary btn-sm" data-reassign-btn="{{ t.id }}" data-version="{{ t.version }}">改派审核人</button>
           {% endif %}
         </div>
         <div class="inline-error" hidden role="alert"></div>
@@ -153,6 +160,10 @@
     <span class="panel-hint">部门恰有一位在职负责人时由其审核；负责人缺失或不唯一时取“指定审核人”</span>
   </div>
   <div class="panel-body">
+    <div class="form-actions">
+      <button type="button" class="btn btn-outline" id="syncReviewersBtn">将未办结事项的审核人同步为当前解析结果</button>
+    </div>
+    <div class="inline-error" id="syncReviewersError" hidden role="alert"></div>
     <div class="table-wrap">
       <table class="data-table responsive">
         <thead>
@@ -180,7 +191,7 @@
     <span class="panel-hint">共 {{ users|length }} 人 · 点击成员展开编辑</span>
   </div>
   <div class="panel-body">
-    <p class="form-hint">部门与负责人信息来源于企业微信通讯录同步（待联调）；角色权限在此配置。管理员可建单、复核销号与配置；高管为只读查看全公司统计、台账与事项；指定审核人在部门负责人缺失或不唯一时承担该部门的指派与审核。</p>
+    <p class="form-hint">部门与负责人信息来源于企业微信通讯录同步（待联调）；角色权限在此配置。管理员可建单、复核销号与配置；高管只读查看统计、台账与事项，可限定全公司或分管主办部门；指定审核人在部门负责人缺失或不唯一时承担该部门的指派与审核。</p>
     <div class="config-list">
       {% for u in users %}
       <details class="config-card user-card">
@@ -193,7 +204,7 @@
             {% if not u.active %}<span class="tag tag-muted">已停用</span>{% endif %}
             {% for r in u.roles %}
               {% if r.role == 'admin' %}<span class="tag tag-primary">管理员</span>
-              {% elif r.role == 'exec' %}<span class="tag tag-primary">高管（只读）</span>
+              {% elif r.role == 'exec' %}<span class="tag tag-primary">高管（只读{% if r.scope_name %} · {{ r.scope_name }}{% endif %}）</span>
               {% elif r.role == 'reviewer' %}<span class="tag tag-primary">指定审核人 · {{ r.scope_name }}</span>{% endif %}
             {% else %}
               <span class="tag">普通成员</span>
@@ -204,7 +215,16 @@
         <form class="config-form role-form" data-userid="{{ u.userid }}" data-username="{{ u.name }}">
           <div class="role-checks">
             <label class="chip"><input type="checkbox" name="role_admin"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'admin')|list }}><span>战略经营部管理员（建单、复核销号、配置）</span></label>
-            <label class="chip"><input type="checkbox" name="role_exec"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|list }}><span>高管（只读查看全公司统计、台账与事项）</span></label>
+            <label class="chip"><input type="checkbox" name="role_exec"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|list }}><span>高管（只读）</span></label>
+          </div>
+          <div class="field">
+            <span>高管查看范围（不勾选部门则视为全公司）</span>
+            <div class="chip-group">
+              <label class="chip"><input type="checkbox" name="exec_scope_all"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|selectattr('scope_dept_id', 'equalto', 0)|list or not (u.roles|selectattr('role', 'equalto', 'exec')|list) }}><span>全公司</span></label>
+              {% for d in depts %}
+              <label class="chip"><input type="checkbox" name="role_exec_dept" value="{{ d.dept_id }}"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|selectattr('scope_dept_id', 'equalto', d.dept_id)|list }}><span>{{ d.name }}</span></label>
+              {% endfor %}
+            </div>
           </div>
           <div class="field">
             <span>指定审核人（勾选生效部门，可多选）</span>
@@ -354,7 +374,17 @@
       var btn = form.querySelector('button[type="submit"]');
       var roles = [];
       if (form.querySelector('[name="role_admin"]').checked) roles.push({ role: 'admin', scope_dept_id: 0 });
-      if (form.querySelector('[name="role_exec"]').checked) roles.push({ role: 'exec', scope_dept_id: 0 });
+      if (form.querySelector('[name="role_exec"]').checked) {
+        var execAll = form.querySelector('[name="exec_scope_all"]');
+        var execDepts = form.querySelectorAll('[name="role_exec_dept"]:checked');
+        if (!execAll.checked && execDepts.length) {
+          Array.prototype.forEach.call(execDepts, function (cb) {
+            roles.push({ role: 'exec', scope_dept_id: Number(cb.value) });
+          });
+        } else {
+          roles.push({ role: 'exec', scope_dept_id: 0 });
+        }
+      }
       Array.prototype.forEach.call(form.querySelectorAll('[name="role_reviewer"]:checked'), function (cb) {
         roles.push({ role: 'reviewer', scope_dept_id: Number(cb.value) });
       });
@@ -394,6 +424,47 @@
       }
     });
   });
+
+  // ---------------- 改派审核人 ----------------
+  Array.prototype.forEach.call(document.querySelectorAll('[data-reassign-btn]'), function (btn) {
+    btn.addEventListener('click', async function () {
+      var item = btn.closest('.transfer-item');
+      var errEl = item ? item.querySelector('.inline-error') : null;
+      DB.clearError(errEl);
+      var taskId = btn.getAttribute('data-reassign-btn');
+      var version = Number(btn.getAttribute('data-version'));
+      var sel = document.querySelector('[data-reassign-select="' + taskId + '"]');
+      var reviewer = sel ? sel.value : '';
+      if (!reviewer) { DB.showError(errEl, '请先选择新的审核人'); return; }
+      if (!window.confirm('确认将该事项审核人改派给所选成员？')) return;
+      DB.setBusy(btn, true);
+      try {
+        await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', { action: 'reassign_reviewer', version: version, reviewer_id: reviewer });
+        noticeGo('已改派审核人', 'roles');
+      } catch (e) {
+        DB.setBusy(btn, false);
+        var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
+        DB.showError(errEl, (e.message || '改派失败') + extra);
+      }
+    });
+  });
+
+  var syncBtn = document.getElementById('syncReviewersBtn');
+  if (syncBtn) {
+    syncBtn.addEventListener('click', async function () {
+      var errEl = document.getElementById('syncReviewersError');
+      DB.clearError(errEl);
+      if (!window.confirm('确认将未办结事项的审核人同步为各部门当前解析出的审核人？')) return;
+      DB.setBusy(syncBtn, true);
+      try {
+        var r = await DB.api('POST', '/api/v1/jobs/sync-reviewers', {});
+        noticeGo('已同步 ' + (r.updated_count || 0) + ' 项事项的审核人', 'roles');
+      } catch (e) {
+        DB.setBusy(syncBtn, false);
+        DB.showError(errEl, e.message || '同步失败');
+      }
+    });
+  }
 
   // ---------------- 提醒任务 ----------------
   var runBtn = document.getElementById('runRemindersBtn');

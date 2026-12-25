@@ -22,6 +22,7 @@
           <div class="meta-wide"><dt>来源 / 依据</dt><dd>{{ t.source }}</dd></div>
           <div><dt>建单日期</dt><dd>{{ t.created_date }}</dd></div>
           {% if t.closed_at %}<div><dt>销号时间</dt><dd>{{ t.closed_at[:16]|replace('T', ' ') }}</dd></div>{% endif %}
+          {% if t.last_submit_close_at %}<div><dt>最近申请闭环</dt><dd>{{ t.last_submit_close_at[:16]|replace('T', ' ') }}{% if t.assignee_submitted_on_time is sameas true %} · 经办人按期提交{% elif t.assignee_submitted_on_time is sameas false %} · 经办人逾期提交{% endif %}</dd></div>{% endif %}
         </dl>
 
         {% if t.description %}
@@ -140,9 +141,51 @@
         </div>
         {% endif %}
 
+        {% if 'reassign_reviewer' in acts %}
+        <div class="action-block">
+          <p class="action-lead">改派本事项审核人。目标须为主办部门在职成员。</p>
+          <label class="field">
+            <span>新审核人</span>
+            <select class="select" id="reassignSelect">
+              <option value="">请选择审核人</option>
+              {% for m in t.reviewer_candidates %}<option value="{{ m.userid }}"{{ ' selected' if m.userid == t.reviewer_id }}>{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
+            </select>
+          </label>
+          <button type="button" class="btn btn-outline btn-block" id="reassignBtn">改派审核人</button>
+        </div>
+        {% endif %}
+
+        {% if 'amend' in acts %}
+        <details class="reject-box" id="amendBox">
+          <summary>更正事项信息</summary>
+          <label class="field"><span>标题</span><input class="input" id="amendTitle" maxlength="120" value="{{ t.title }}"></label>
+          <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
+          <label class="field">
+            <span>主办部门</span>
+            <select class="select" id="amendOwner">
+              {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if d.dept_id == t.owner_dept_id }}>{{ d.name }}</option>{% endfor %}
+            </select>
+          </label>
+          <label class="field"><span>更正说明（选填）</span><input class="input" id="amendNote" maxlength="1000"></label>
+          <button type="button" class="btn btn-outline btn-block" id="amendBtn">保存更正</button>
+        </details>
+        {% endif %}
+
+        {% if 'cancel' in acts %}
+        <details class="reject-box" id="cancelBox">
+          <summary>作废事项</summary>
+          <label class="field">
+            <span>作废原因（必填）</span>
+            <textarea class="textarea" id="cancelNote" rows="3" maxlength="1000" placeholder="请写作废原因"></textarea>
+          </label>
+          <button type="button" class="btn btn-danger-outline btn-block" id="cancelBtn">确认作废</button>
+        </details>
+        {% endif %}
+
         {% if not acts %}
         <p class="action-lead muted">
           {% if t.stage == 'closed' %}事项已复核通过并销号，无需进一步操作。
+          {% elif t.stage == 'cancelled' %}事项已作废，无需进一步操作。
           {% elif t.stage == 'pending_assign' %}等待主办部门负责人指定经办人。
           {% elif t.stage in ('progress_review', 'dept_review') %}等待审核人处理。
           {% elif t.stage == 'final_review' %}等待战略经营部复核销号。
@@ -182,11 +225,16 @@
     DB.clearError(errEl);
     if (payload.action === 'assign' && !payload.assignee_id) { DB.showError(errEl, '请选择经办人'); return; }
     if (payload.action === 'transfer' && !payload.assignee_id) { DB.showError(errEl, '请选择接收的经办人'); return; }
+    if (payload.action === 'reassign_reviewer' && !payload.reviewer_id) { DB.showError(errEl, '请选择新的审核人'); return; }
     if (payload.action === 'reject') {
       if (!(payload.note || '').trim()) { DB.showError(errEl, '退回原因必填，请写明需要补充或修改的内容'); return; }
       needConfirm = true;
     }
-    if (needConfirm && !window.confirm(payload.action === 'reject' ? '确认退回给经办人补充材料？' : '确认执行该操作？')) return;
+    if (payload.action === 'cancel') {
+      if (!(payload.note || '').trim()) { DB.showError(errEl, '作废原因必填'); return; }
+      needConfirm = true;
+    }
+    if (needConfirm && !window.confirm(payload.action === 'reject' ? '确认退回给经办人补充材料？' : (payload.action === 'cancel' ? '确认作废该事项？作废后不计入统计。' : '确认执行该操作？'))) return;
     DB.setBusy(btn, true);
     try {
       await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', Object.assign({ version: version }, payload));
@@ -209,6 +257,24 @@
   var transferBtn = document.getElementById('transferBtn');
   if (transferBtn) transferBtn.addEventListener('click', function () {
     run(transferBtn, { action: 'transfer', assignee_id: document.getElementById('transferSelect').value }, '已转交经办人');
+  });
+  var reassignBtn = document.getElementById('reassignBtn');
+  if (reassignBtn) reassignBtn.addEventListener('click', function () {
+    run(reassignBtn, { action: 'reassign_reviewer', reviewer_id: document.getElementById('reassignSelect').value }, '已改派审核人', true);
+  });
+  var amendBtn = document.getElementById('amendBtn');
+  if (amendBtn) amendBtn.addEventListener('click', function () {
+    run(amendBtn, {
+      action: 'amend',
+      title: document.getElementById('amendTitle').value,
+      due_on: document.getElementById('amendDue').value,
+      owner_dept_id: Number(document.getElementById('amendOwner').value),
+      note: document.getElementById('amendNote').value
+    }, '已更正事项信息', true);
+  });
+  var cancelBtn = document.getElementById('cancelBtn');
+  if (cancelBtn) cancelBtn.addEventListener('click', function () {
+    run(cancelBtn, { action: 'cancel', note: document.getElementById('cancelNote').value }, '事项已作废');
   });
 })();
 </script>

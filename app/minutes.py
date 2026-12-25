@@ -358,22 +358,37 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
         owner_id, helper_ids = detect_owner_helpers(body, hits, dept_by_id)
         type_id, type_name = suggest_type(body, source_name, type_ids)
         deadline = parse_deadline(body, meeting_date)
+        # 无责任部门且无截止日期的综述句不作为待办候选
+        if not owner_id and not deadline:
+            continue
         title = derive_title(body)
         confidence = "high" if (owner_id and deadline and meeting_date) else ("medium" if (owner_id or deadline) else "low")
         excerpt = f"第 {line_no} 行：{body[:90]}{'…' if len(body) > 90 else ''}"
+        helper_names = [dept_by_id[h]["name"] for h in helper_ids]
+        due_on = deadline.isoformat() if deadline else None
+        confidence_label = {"high": "高", "medium": "中", "low": "低"}[confidence]
+        source = meeting_name or filename
         candidates.append({
             "title": title,
             "description": body,
+            "type_id": type_id,
+            "type_name": type_name,
             "suggested_type_id": type_id,
             "suggested_type_name": type_name,
+            "source": source,
             "occurred_on": meeting_date.isoformat() if meeting_date else None,
-            "suggested_due_on": deadline.isoformat() if deadline else None,
+            "due_on": due_on,
+            "suggested_due_on": due_on,
             "owner_dept_id": owner_id,
             "owner_dept_name": dept_by_id[owner_id]["name"] if owner_id else None,
             "helper_dept_ids": helper_ids,
-            "helper_dept_names": [dept_by_id[h]["name"] for h in helper_ids],
+            "helper_names": helper_names,
+            "helper_dept_names": helper_names,
+            "excerpt": excerpt,
             "source_excerpt": excerpt,
+            "page_hint": line_no,
             "source_line": line_no,
             "confidence": confidence,
+            "confidence_label": confidence_label,
         })
     return candidates
