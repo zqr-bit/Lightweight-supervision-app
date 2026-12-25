@@ -351,7 +351,8 @@ def login_page(request: Request, conn=Depends(get_conn), next: str = "/"):
     next_url = safe_next(next)
     uid = read_session_userid(request)
     current_user = workflow.user_context(conn, uid) if uid else None
-    ctx = base_ctx(request, None, active="")
+    ctx = base_ctx(request, None, active="", banner_title="经营督办",
+                   banner_summary="本地模拟登录。请选择一位成员身份进入。")
     ctx.update({"users": _login_users(conn), "next": next_url, "current_user": current_user, "error": None})
     return render(request, "login.html", ctx)
 
@@ -362,7 +363,8 @@ def login_submit(request: Request, conn=Depends(get_conn), userid: str = Form(""
         return _error_page(request, 403, "MOCK_LOGIN_DISABLED", "生产环境已关闭模拟登录，请从企业微信工作台进入本应用。")
     user = workflow.user_context(conn, userid.strip())
     if not user:
-        ctx = base_ctx(request, None, active="")
+        ctx = base_ctx(request, None, active="", banner_title="经营督办",
+                       banner_summary="本地模拟登录。请选择一位成员身份进入。")
         ctx.update({"users": _login_users(conn), "next": safe_next(next), "current_user": None,
                     "error": "该模拟成员不存在或已停用，请重新选择。"})
         return render(request, "login.html", ctx, status_code=400)

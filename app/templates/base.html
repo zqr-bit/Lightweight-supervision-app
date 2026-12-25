@@ -37,14 +37,13 @@
 </header>
 
 {% if banner_title %}
-<section class="banner{% if is_home %} banner-home{% endif %}">
+<section class="banner{% if is_home %} banner-home{% endif %}" aria-label="页面标题">
   <div class="banner-inner">
     <div class="banner-text">
       <h1>{{ banner_title }}</h1>
       {% if banner_summary %}<p>{{ banner_summary }}</p>{% endif %}
     </div>
   </div>
-  {% if is_home %}<div class="banner-art" role="img" aria-label="风光电基地"></div>{% endif %}
 </section>
 {% endif %}
 
