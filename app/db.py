@@ -24,7 +24,7 @@ SCHEMA_VERSION = 1
 
 _TABLES_IN_DROP_ORDER = [
     "notifications", "event_files", "events", "task_helpers", "tasks",
-    "files", "task_types", "roles", "memberships", "users", "departments",
+    "files", "task_types", "app_settings", "roles", "memberships", "users", "departments",
 ]
 
 _INDEX_SQL = [

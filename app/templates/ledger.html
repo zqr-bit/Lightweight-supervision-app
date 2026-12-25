@@ -44,7 +44,7 @@
     <div class="filter-actions">
       <button class="btn btn-primary" type="submit">查询</button>
       <a class="btn btn-outline" href="/ledger">重置</a>
-      {% if user.is_admin %}<a class="btn btn-primary" href="/tasks/new">新建督办</a>{% endif %}
+      {% if user.can_create %}<a class="btn btn-primary" href="/tasks/new">新建督办</a>{% endif %}
     </div>
   </div>
 </form>

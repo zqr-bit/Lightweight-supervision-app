@@ -65,12 +65,20 @@ MEMBERSHIPS = [
 ]
 
 # userid, role, scope_dept_id（0=全公司）
-# 角色只有两种：战略经营部管理员（建单、复核销号、配置）与分管高管（只读）。
-# 主办部门负责人（memberships.is_leader）与经办人直接来自通讯录成员关系，无需另行配置。
+# 权限按组织架构自动推导（见 workflow.user_context）：
+# - 战略经营部（部门 10）除部门负责人外的成员 → 可建单派发（creator，无需配置）；
+# - 高管部门（app_settings.exec_dept_id，演示数据为根部门 1，冯军/宋涛直属）成员 → 只读全公司；
+# - 各部门负责人（memberships.is_leader=1）→ 指定经办人、确认进度、审核闭环；
+# - 其余成员 → 经办人，由部门负责人指定。
+# roles 表仅保留“督办管理员”（复核销号、更正/作废、配置；生产用 grant-admin 授予首位管理员）。
 ROLES = [
     ("zhangwei", "admin", 0),
-    ("fengjun", "exec", 0),
-    ("songtao", "exec", 0),
+]
+
+# app_settings 键值：战略经营部 dept_id=10；高管部门 dept_id=1（公司根部门，演示数据中冯军、宋涛直属）
+SETTINGS = [
+    ("strategy_dept_id", "10"),
+    ("exec_dept_id", "1"),
 ]
 
 TASK_TYPES = [
@@ -107,6 +115,11 @@ def seed_base(conn) -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO roles (userid, role, scope_dept_id) VALUES (?, ?, ?)",
                 (userid, role, scope),
+            )
+        for key, value in SETTINGS:
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                (key, value),
             )
         import json
         for name, rule in TASK_TYPES:

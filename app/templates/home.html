@@ -39,7 +39,7 @@
       {% if has_filter %}<a class="filter-reset" href="/?tab={{ tab }}">重置筛选</a>{% endif %}
     </div>
   </details>
-  {% if user.is_admin %}
+  {% if user.can_create %}
   <a class="btn btn-primary btn-sm" href="/tasks/new">新建督办</a>
   {% endif %}
   <span class="filter-date">{{ today_text }}</span>

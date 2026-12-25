@@ -536,7 +536,7 @@ def page_ledger(request: Request, conn=Depends(get_conn),
 @app.get("/tasks/new", response_class=HTMLResponse)
 def page_task_new(request: Request, conn=Depends(get_conn)):
     user = page_user(request, conn)
-    if not user["is_admin"]:
+    if not user["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可新建督办事项")
     types = [t for t in workflow.list_task_types(conn) if t["active"]]
     depts = workflow.dept_options(conn)
@@ -562,6 +562,8 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
         "default_due": (today + __import__("datetime").timedelta(days=7)).isoformat(),
         "allowed_exts": "PDF、Word(docx)、文本(txt/md)",
         "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
+        # 管理员派发后去看待指定清单；战略经营部其他成员回首页查看自己派出的事项
+        "after_dispatch_url": "/ledger?stage=pending_assign" if user["is_admin"] else "/",
     })
     return render(request, "task_new.html", ctx)
 
@@ -710,32 +712,6 @@ def page_stats(request: Request, conn=Depends(get_conn), as_of: str = "", dept_i
     return render(request, "stats.html", ctx)
 
 
-def _config_users(conn) -> list[dict]:
-    dept_names = {r["dept_id"]: r["name"] for r in conn.execute("SELECT dept_id, name FROM departments").fetchall()}
-    out = []
-    rows = conn.execute(
-        """SELECT u.* FROM users u ORDER BY
-           (SELECT MIN(d.sort) FROM memberships m JOIN departments d ON d.dept_id = m.dept_id WHERE m.userid = u.userid),
-           u.userid"""
-    ).fetchall()
-    for u in rows:
-        mems = conn.execute(
-            """SELECT m.dept_id, m.is_leader FROM memberships m JOIN departments d ON d.dept_id = m.dept_id
-               WHERE m.userid = ? ORDER BY m.is_leader DESC, d.sort""", (u["userid"],)
-        ).fetchall()
-        roles = conn.execute("SELECT role, scope_dept_id FROM roles WHERE userid = ? ORDER BY role, scope_dept_id",
-                             (u["userid"],)).fetchall()
-        out.append({
-            "userid": u["userid"], "name": u["name"], "position": u["position"], "active": bool(u["active"]),
-            "depts": [{"dept_id": m["dept_id"], "name": dept_names.get(m["dept_id"], ""), "is_leader": bool(m["is_leader"])} for m in mems],
-            "roles": [{"role": r["role"], "scope_dept_id": r["scope_dept_id"],
-                       "scope_name": ("全公司" if r["role"] == "exec" and int(r["scope_dept_id"]) == 0
-                                      else dept_names.get(r["scope_dept_id"], "") if r["role"] in ("reviewer", "exec") else None)}
-                      for r in roles],
-        })
-    return out
-
-
 def _config_notifications(conn, limit: int = 60) -> list[dict]:
     rows = conn.execute(
         """SELECT n.*, u.name AS recipient_name, t.code AS task_code, t.title AS task_title
@@ -784,13 +760,19 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可访问配置")
     tab = tab if tab in ("types", "roles", "notifications") else "types"
     depts = workflow.dept_options(conn)
+    admin_rows = conn.execute(
+        """SELECT DISTINCT u.userid, u.name FROM roles r JOIN users u ON u.userid = r.userid
+           WHERE r.role = 'admin' AND u.active = 1 ORDER BY u.userid"""
+    ).fetchall()
     ctx = base_ctx(request, user, active="config", banner_title="配置",
-                   banner_summary="事项类型与提醒规则、人员权限、转交清单与消息通知")
+                   banner_summary="事项类型与提醒规则、组织与权限、转交清单与消息通知")
     ctx.update({
         "tab": tab,
         "types": workflow.list_task_types(conn),
-        "users": _config_users(conn),
         "depts": depts,
+        "all_depts": workflow.all_dept_options(conn),
+        "org": workflow.org_settings(conn),
+        "admins": [dict(r) for r in admin_rows],
         "transfers": _config_transfers(conn, user),
         "notifications": _config_notifications(conn),
         "dev_mode": config.DEV_MODE,
@@ -811,6 +793,7 @@ def api_me(request: Request, conn=Depends(get_conn)):
         "dept_name": user["dept_name"], "display": user["display"],
         "leader_dept_ids": user["leader_dept_ids"], "reviewer_dept_ids": user["reviewer_dept_ids"],
         "managed_dept_ids": user["managed_dept_ids"], "is_admin": user["is_admin"], "is_exec": user["is_exec"],
+        "is_exec_all": user["is_exec_all"], "is_creator": user["is_creator"], "can_create": user["can_create"],
     }
 
 
@@ -841,7 +824,7 @@ def api_download_file(request: Request, file_id: int, conn=Depends(get_conn)):
 @app.post("/api/v1/minutes/extract")
 def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
-    if not user["is_admin"]:
+    if not user["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可提取会议纪要")
     try:
         file_id = int(payload.get("file_id"))
@@ -975,6 +958,12 @@ def api_update_task_type(request: Request, type_id: int, conn=Depends(get_conn),
 def api_set_roles(request: Request, userid: str, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
     return workflow.set_user_roles(conn, user["userid"], userid, payload)
+
+
+@app.put("/api/v1/org-settings")
+def api_update_org_settings(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    return workflow.update_org_settings(conn, user["userid"], payload)
 
 
 @app.get("/api/v1/org")

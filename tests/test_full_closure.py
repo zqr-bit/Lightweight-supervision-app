@@ -1064,7 +1064,7 @@ def test_detail_amend_form_and_config_transfer_list_render(conn, client):
     # 转交清单：经办人与审核人均停用；候选里出现工程管理部其他在职成员
     r = client.get("/admin/config", params={"tab": "roles"})
     assert r.status_code == 200
-    assert "经办人已停用" in r.text and "审核人已停用" in r.text
+    assert "经办人已停用" in r.text and "部门负责人已停用" in r.text
     assert f'data-transfer-select="{tid}"' in r.text and f'data-reassign-select="{tid}"' in r.text
     assert "陈杰" in r.text
     logout(client)

@@ -171,10 +171,11 @@ def test_detail_submit_close_fields(conn):
 
 
 def test_exec_scope_dept(conn, client):
-    workflow.set_user_roles(conn, "zhangwei", "fengjun", {
+    # 冯军属于高管部门（根部门）自动只读全公司；限定部门范围的高管用 role 接口补充（此处用郑爽）
+    workflow.set_user_roles(conn, "zhangwei", "zhengshuang", {
         "roles": [{"role": "exec", "scope_dept_id": 11}],
     })
-    ctx = workflow.user_context(conn, "fengjun")
+    ctx = workflow.user_context(conn, "zhengshuang")
     assert ctx["is_exec"] and not ctx["is_exec_all"]
     assert ctx["exec_scopes"] == [11]
     assert workflow.stats_scope_depts(conn, ctx) == [11]
@@ -190,7 +191,7 @@ def test_exec_scope_dept(conn, client):
         "type_id": 1, "owner_dept_id": 11, "helper_dept_ids": [],
     }, notify=False)
 
-    login(client, "fengjun")
+    login(client, "zhengshuang")
     r = client.get("/api/v1/stats")
     assert r.status_code == 200
     assert r.json()["totals"]["tasks"] == 1
@@ -223,7 +224,8 @@ def test_admin_actions_api_and_pages(client, conn):
     assert r.status_code == 200 and "updated_count" in r.json()
     r = client.get("/admin/config", params={"tab": "roles"})
     assert r.status_code == 200
-    assert "成员与角色权限" in r.text
-    # 人员权限只保留管理员 / 分管高管两种配置，不再出现“指定审核人”配置与审核人总览
+    # 组织与权限按通讯录自动推导：不逐人配置角色，只设置战略经营部与高管部门
+    assert "组织与权限" in r.text and 'id="orgSettingsForm"' in r.text
+    assert 'name="strategy_dept_id"' in r.text and 'name="exec_dept_id"' in r.text
+    assert "成员与角色权限" not in r.text and 'name="role_reviewer"' not in r.text
     assert "指定审核人" not in r.text and "部门审核人总览" not in r.text
-    assert 'name="role_reviewer"' not in r.text

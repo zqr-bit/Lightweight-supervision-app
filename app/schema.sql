@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS roles (
     PRIMARY KEY (userid, role, scope_dept_id)
 );
 
+-- 组织与权限设置（键值）：strategy_dept_id=战略经营部（该部门负责人以外的成员可建单派发）；
+-- exec_dept_id=高管部门（该部门成员只读全公司，留空表示未指定）。
+CREATE TABLE IF NOT EXISTS app_settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS task_types (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT NOT NULL UNIQUE,

@@ -93,6 +93,9 @@ NOTIFY_STATUS_LABELS = {
 }
 
 ROOT_DEPT_ID = 1
+# 组织与权限设置（app_settings 键）：战略经营部普通成员自动可建单派发；高管部门成员自动只读全公司
+SETTING_STRATEGY_DEPT = "strategy_dept_id"
+SETTING_EXEC_DEPT = "exec_dept_id"
 DEFAULT_REMINDER = {
     "period": "weekly", "weekday": 1, "time": "09:00",
     "lead_days": 3, "overdue_every_days": 1,
@@ -148,6 +151,22 @@ def user_context(conn, userid: str) -> dict | None:
             exec_scopes.append(scope)
         elif role == "reviewer" and scope > 0:
             reviewer_depts.append(scope)
+    # 权限从组织架构自动推导（无需逐人配置角色）：
+    # 战略经营部（部门负责人除外）成员可建单派发；高管部门成员只读全公司。
+    settings = org_settings(conn)
+    strategy_dept_id = settings["strategy_dept_id"]
+    is_creator = False
+    if strategy_dept_id is not None and any(m["dept_id"] == strategy_dept_id for m in mems):
+        is_strategy_leader = any(m["dept_id"] == strategy_dept_id and m["is_leader"] for m in mems)
+        is_creator = not is_strategy_leader
+    exec_dept_id = settings["exec_dept_id"]
+    if exec_dept_id is not None and any(m["dept_id"] == exec_dept_id for m in mems):
+        is_exec = True
+        exec_scopes.append(0)
+        if "exec" not in role_names:
+            role_names.append("exec")
+    if is_creator and "creator" not in role_names:
+        role_names.append("creator")
     is_exec_all = is_exec and (0 in exec_scopes or not exec_scopes)
     managed = sorted(set(leader_depts) | set(reviewer_depts))
     primary = mems[0] if mems else None
@@ -163,6 +182,8 @@ def user_context(conn, userid: str) -> dict | None:
         "reviewer_dept_ids": sorted(set(reviewer_depts)),
         "managed_dept_ids": managed,
         "is_admin": is_admin,
+        "is_creator": is_creator,
+        "can_create": bool(is_admin or is_creator),
         "is_exec": is_exec,
         "is_exec_all": is_exec_all,
         "exec_scopes": sorted(set(s for s in exec_scopes if s > 0)),
@@ -186,6 +207,96 @@ def dept_options(conn) -> list[dict]:
         (ROOT_DEPT_ID,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def all_dept_options(conn) -> list[dict]:
+    """全部启用部门（含公司根节点），用于组织与权限设置（如高管部门）。"""
+    rows = conn.execute(
+        "SELECT dept_id, parent_id, name FROM departments WHERE active = 1 ORDER BY sort, dept_id"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _int_or_none(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _dept_name(conn, dept_id: int | None) -> str:
+    if dept_id is None:
+        return ""
+    row = conn.execute("SELECT name FROM departments WHERE dept_id = ?", (dept_id,)).fetchone()
+    return row["name"] if row else ""
+
+
+def org_settings(conn) -> dict:
+    """组织口径：战略经营部与高管部门（权限仍由通讯录成员关系自动推导）。
+
+    - strategy_dept_id：未设置时按部门名称含“战略经营”自动识别；
+    - exec_dept_id：未设置或留空表示不指定高管部门。
+    """
+    rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    vals = {r["key"]: r["value"] for r in rows}
+    strategy = _int_or_none(vals.get(SETTING_STRATEGY_DEPT))
+    if strategy is None:
+        row = conn.execute(
+            """SELECT dept_id FROM departments
+               WHERE active = 1 AND dept_id != ? AND name LIKE '%战略经营%'
+               ORDER BY dept_id LIMIT 1""",
+            (ROOT_DEPT_ID,),
+        ).fetchone()
+        strategy = int(row["dept_id"]) if row else None
+    exec_dept = _int_or_none(vals.get(SETTING_EXEC_DEPT)) if SETTING_EXEC_DEPT in vals else None
+    return {
+        "strategy_dept_id": strategy,
+        "exec_dept_id": exec_dept,
+        "strategy_dept_name": _dept_name(conn, strategy),
+        "exec_dept_name": _dept_name(conn, exec_dept),
+    }
+
+
+def update_org_settings(conn, actor_id: str, data: dict) -> dict:
+    """管理员维护组织口径（战略经营部 / 高管部门）；逐个成员的角色不再手工配置。"""
+    actor = user_context(conn, actor_id)
+    if not actor:
+        raise AppError(401, "UNAUTHENTICATED", "请先登录")
+    if not actor["is_admin"]:
+        raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可修改组织与权限设置")
+    if not isinstance(data, dict):
+        raise AppError(422, "VALIDATION_ERROR", "请求体格式不正确")
+    strategy_id = _int_or_none(data.get("strategy_dept_id"))
+    if strategy_id is None:
+        raise AppError(422, "VALIDATION_ERROR", "请选择战略经营部")
+    row = conn.execute(
+        "SELECT dept_id FROM departments WHERE dept_id = ? AND active = 1", (strategy_id,)
+    ).fetchone()
+    if not row or strategy_id == ROOT_DEPT_ID:
+        raise AppError(422, "VALIDATION_ERROR", "战略经营部必须是有效的部门")
+    raw_exec = data.get("exec_dept_id")
+    exec_id: int | None = None
+    if raw_exec not in (None, "", 0, "0"):
+        exec_id = _int_or_none(raw_exec)
+        if exec_id is None:
+            raise AppError(422, "VALIDATION_ERROR", "高管部门参数不正确")
+        row = conn.execute(
+            "SELECT dept_id FROM departments WHERE dept_id = ? AND active = 1", (exec_id,)
+        ).fetchone()
+        if not row:
+            raise AppError(422, "VALIDATION_ERROR", "高管部门必须是有效的部门")
+    with db.tx(conn):
+        conn.execute(
+            """INSERT INTO app_settings (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (SETTING_STRATEGY_DEPT, str(strategy_id)),
+        )
+        conn.execute(
+            """INSERT INTO app_settings (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (SETTING_EXEC_DEPT, "" if exec_id is None else str(exec_id)),
+        )
+    return org_settings(conn)
 
 
 def dept_members(conn, dept_id: int) -> list[dict]:
@@ -1054,7 +1165,7 @@ def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
     actor = user_context(conn, actor_id)
     if not actor:
         raise AppError(401, "UNAUTHENTICATED", "请先登录")
-    if not actor["is_admin"]:
+    if not actor["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
     v = _prepare_new_task(conn, data)
     with db.tx(conn):
@@ -1071,7 +1182,7 @@ def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
     actor = user_context(conn, actor_id)
     if not actor:
         raise AppError(401, "UNAUTHENTICATED", "请先登录")
-    if not actor["is_admin"]:
+    if not actor["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
     if not isinstance(items, (list, tuple)) or not items:
         raise AppError(422, "VALIDATION_ERROR", "请至少保留一条要派发的事项")
@@ -2150,7 +2261,7 @@ def create_file(conn, uploader_id: str, filename: str, content: bytes, purpose: 
 
     task_id_int: int | None = None
     if purpose == "minutes":
-        if not actor["is_admin"]:
+        if not actor["can_create"]:
             raise AppError(403, "FORBIDDEN", "仅战略经营部可上传会议纪要")
     else:
         try:

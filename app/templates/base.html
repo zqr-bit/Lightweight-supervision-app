@@ -22,7 +22,7 @@
       <a class="nav-link{{ ' active' if active_nav == 'home' }}" href="/">我的待办</a>
       {% if show_ledger %}<a class="nav-link{{ ' active' if active_nav == 'ledger' }}" href="/ledger">督办台账</a>{% endif %}
       {% if show_stats %}<a class="nav-link{{ ' active' if active_nav == 'stats' }}" href="/stats">统计分析</a>{% endif %}
-      {% if user.is_admin %}<a class="nav-link{{ ' active' if active_nav == 'new' }}" href="/tasks/new">新建督办</a>{% endif %}
+      {% if user.can_create %}<a class="nav-link{{ ' active' if active_nav == 'new' }}" href="/tasks/new">新建督办</a>{% endif %}
       {% if user.is_admin %}<a class="nav-link{{ ' active' if active_nav == 'config' }}" href="/admin/config">配置</a>{% endif %}
     </nav>
     <div class="user-chip">

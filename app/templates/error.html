@@ -20,7 +20,7 @@
     <a class="btn btn-primary" href="/">返回首页</a>
     {% if user %}
     <button type="button" class="btn btn-outline" onclick="history.back()">返回上一页</button>
-    {% if user.is_admin %}<a class="btn btn-outline" href="/tasks/new">新建督办</a>{% endif %}
+    {% if user.can_create %}<a class="btn btn-outline" href="/tasks/new">新建督办</a>{% endif %}
     <a class="btn btn-outline" href="/logout">退出登录</a>
     {% else %}
     <a class="btn btn-outline" href="/login">重新登录</a>

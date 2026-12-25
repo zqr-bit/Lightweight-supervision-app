@@ -402,7 +402,7 @@
     DB.setBusy(dispatchBtn, true, '正在派发…');
     try {
       var res = await DB.api('POST', '/api/v1/tasks/batch', { items: payloadItems() });
-      DB.go('/ledger?stage=pending_assign', '已批量建单派发 ' + res.count + ' 条，已通知主办部门负责人指定经办人');
+      DB.go('{{ after_dispatch_url }}', '已批量建单派发 ' + res.count + ' 条，已通知主办部门负责人指定经办人');
     } catch (e) {
       busy = false;
       DB.setBusy(dispatchBtn, false);

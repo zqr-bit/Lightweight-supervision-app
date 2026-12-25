@@ -54,7 +54,7 @@
 {% block content %}
 <div class="tabs tabs-page" role="tablist">
   <a class="tab{{ ' active' if tab == 'types' }}" href="/admin/config?tab=types">事项类型与提醒</a>
-  <a class="tab{{ ' active' if tab == 'roles' }}" href="/admin/config?tab=roles">人员权限{% if transfers %}<span class="count">{{ transfers|length }}</span>{% endif %}</a>
+  <a class="tab{{ ' active' if tab == 'roles' }}" href="/admin/config?tab=roles">组织与权限{% if transfers %}<span class="count">{{ transfers|length }}</span>{% endif %}</a>
   <a class="tab{{ ' active' if tab == 'notifications' }}" href="/admin/config?tab=notifications">消息通知</a>
 </div>
 
@@ -110,7 +110,7 @@
 <section class="panel">
   <div class="panel-head">
     <h2 class="panel-title">转交清单</h2>
-    <span class="panel-hint">经办人或审核人已停用的未办结事项 · 共 {{ transfers|length }} 项</span>
+    <span class="panel-hint">经办人或部门负责人已停用的未办结事项 · 共 {{ transfers|length }} 项</span>
   </div>
   <div class="panel-body">
     {% if transfers %}
@@ -122,10 +122,10 @@
           <div class="cell-sub">{{ t.code }} · {{ t.owner_dept_name }} · 截止 {{ t.due_on }}（{{ t.deadline_text }}）· 原经办人 {{ t.assignee_name or '未指定' }}</div>
           <div class="transfer-tags">
             {% if t.assignee_inactive %}<span class="tag tag-warn">经办人已停用</span>{% endif %}
-            {% if t.reviewer_inactive %}<span class="tag tag-warn">审核人已停用</span>{% endif %}
+            {% if t.reviewer_inactive %}<span class="tag tag-warn">部门负责人已停用</span>{% endif %}
           </div>
           {% if t.reviewer_inactive %}
-          <p class="form-hint">审核人已停用：请选择主办部门在职成员或该部门指定审核人接任。</p>
+          <p class="form-hint">部门负责人已停用：请选择主办部门在职成员接任。</p>
           {% endif %}
         </div>
         <div class="transfer-side">
@@ -156,53 +156,64 @@
 
 <section class="panel">
   <div class="panel-head">
-    <h2 class="panel-title">成员与角色权限</h2>
-    <span class="panel-hint">共 {{ users|length }} 人 · 点击成员展开编辑</span>
+    <h2 class="panel-title">组织与权限</h2>
+    <span class="panel-hint">权限按企业微信通讯录自动判定，无需逐人配置角色</span>
   </div>
   <div class="panel-body">
-    <p class="form-hint">部门、部门负责人与成员信息来源于企业微信通讯录同步（待联调）：主办部门负责人负责指派经办人与审核，经办人由负责人在本部门成员中指定，两者均无需在此配置。这里只需维护两种角色：战略经营部管理员（建单派发、复核销号、配置）与分管高管（只读查看统计、台账与事项，可限定全公司或分管部门）。</p>
-    <div class="config-list">
-      {% for u in users %}
-      <details class="config-card user-card">
-        <summary class="config-card-summary">
-          <span class="config-card-main">
-            <strong class="config-card-title">{{ u.name }} <span class="muted-uid">{{ u.userid }}</span></strong>
-            <span class="config-card-sub">{% for m in u.depts %}{{ m.name }}{% if m.is_leader %}（负责人）{% endif %}{% if not loop.last %}、{% endif %}{% endfor %}{% if u.position %} · {{ u.position }}{% endif %}</span>
-          </span>
-          <span class="config-card-side">
-            {% if not u.active %}<span class="tag tag-muted">已停用</span>{% endif %}
-            {% for r in u.roles %}
-              {% if r.role == 'admin' %}<span class="tag tag-primary">管理员</span>
-              {% elif r.role == 'exec' %}<span class="tag tag-primary">高管（只读{% if r.scope_name %} · {{ r.scope_name }}{% endif %}）</span>
-              {% elif r.role == 'reviewer' %}<span class="tag tag-primary">指定审核人 · {{ r.scope_name }}</span>{% endif %}
-            {% else %}
-              <span class="tag">普通成员</span>
-            {% endfor %}
-            <span class="edit-hint">编辑角色</span>
-          </span>
-        </summary>
-        <form class="config-form role-form" data-userid="{{ u.userid }}" data-username="{{ u.name }}">
-          <div class="role-checks">
-            <label class="chip"><input type="checkbox" name="role_admin"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'admin')|list }}><span>战略经营部管理员（建单、复核销号、配置）</span></label>
-            <label class="chip"><input type="checkbox" name="role_exec"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|list }}><span>高管（只读）</span></label>
-          </div>
-          <div class="field">
-            <span>高管查看范围（不勾选部门则视为全公司）</span>
-            <div class="chip-group">
-              <label class="chip"><input type="checkbox" name="exec_scope_all"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|selectattr('scope_dept_id', 'equalto', 0)|list or not (u.roles|selectattr('role', 'equalto', 'exec')|list) }}><span>全公司</span></label>
-              {% for d in depts %}
-              <label class="chip"><input type="checkbox" name="role_exec_dept" value="{{ d.dept_id }}"{{ ' checked' if u.roles|selectattr('role', 'equalto', 'exec')|selectattr('scope_dept_id', 'equalto', d.dept_id)|list }}><span>{{ d.name }}</span></label>
-              {% endfor %}
-            </div>
-          </div>
-          <div class="inline-error" hidden role="alert"></div>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary">保存角色</button>
-          </div>
-        </form>
-      </details>
-      {% endfor %}
+    <p class="form-hint">部门、成员与部门负责人均来自企业微信通讯录同步（待联调），系统按组织关系自动给出权限，不需要逐人勾选角色：</p>
+    <div class="table-wrap">
+      <table class="data-table responsive">
+        <thead><tr><th>身份</th><th>怎么判定</th><th>能做什么</th></tr></thead>
+        <tbody>
+          <tr>
+            <td data-label="身份">战略经营部成员</td>
+            <td data-label="怎么判定">属于「战略经营部」且不是部门负责人</td>
+            <td data-label="能做什么">建单派发：上传会议纪要、提取候选、批量派发</td>
+          </tr>
+          <tr>
+            <td data-label="身份">部门负责人</td>
+            <td data-label="怎么判定">通讯录中各部门的负责人</td>
+            <td data-label="能做什么">本部门作为主办部门的事项：指定经办人、确认进度、审核闭环</td>
+          </tr>
+          <tr>
+            <td data-label="身份">其他成员</td>
+            <td data-label="怎么判定">除上述以外的在职成员</td>
+            <td data-label="能做什么">经办人，由所在部门负责人指定</td>
+          </tr>
+          <tr>
+            <td data-label="身份">高管</td>
+            <td data-label="怎么判定">属于「高管部门」的成员</td>
+            <td data-label="能做什么">只读查看全部事项、督办台账与统计分析</td>
+          </tr>
+          <tr>
+            <td data-label="身份">督办管理员</td>
+            <td data-label="怎么判定">{% for a in admins %}{{ a.name }}{% if not loop.last %}、{% endif %}{% else %}未设置{% endfor %}</td>
+            <td data-label="能做什么">复核销号、更正、作废与配置（命令行 grant-admin 授予）</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
+    <form class="config-form" id="orgSettingsForm">
+      <div class="form-grid">
+        <label class="field">
+          <span>战略经营部 *</span>
+          <select class="select" name="strategy_dept_id">
+            {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if org.strategy_dept_id == d.dept_id }}>{{ d.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="field">
+          <span>高管部门（只读全公司）</span>
+          <select class="select" name="exec_dept_id">
+            <option value="">不指定</option>
+            {% for d in all_depts %}<option value="{{ d.dept_id }}"{{ ' selected' if org.exec_dept_id == d.dept_id }}>{{ d.name }}{% if d.dept_id == 1 %}（公司根部门）{% endif %}</option>{% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="inline-error" hidden role="alert"></div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">保存组织与权限</button>
+      </div>
+    </form>
   </div>
 </section>
 {% endif %}
@@ -326,38 +337,30 @@
     });
   });
 
-  // ---------------- 成员角色 ----------------
-  Array.prototype.forEach.call(document.querySelectorAll('.role-form'), function (form) {
-    form.addEventListener('submit', async function (ev) {
+  // ---------------- 组织与权限 ----------------
+  var orgForm = document.getElementById('orgSettingsForm');
+  if (orgForm) {
+    orgForm.addEventListener('submit', async function (ev) {
       ev.preventDefault();
-      var errEl = form.querySelector('.inline-error');
+      var errEl = orgForm.querySelector('.inline-error');
       DB.clearError(errEl);
-      var btn = form.querySelector('button[type="submit"]');
-      var roles = [];
-      if (form.querySelector('[name="role_admin"]').checked) roles.push({ role: 'admin', scope_dept_id: 0 });
-      if (form.querySelector('[name="role_exec"]').checked) {
-        var execAll = form.querySelector('[name="exec_scope_all"]');
-        var execDepts = form.querySelectorAll('[name="role_exec_dept"]:checked');
-        if (!execAll.checked && execDepts.length) {
-          Array.prototype.forEach.call(execDepts, function (cb) {
-            roles.push({ role: 'exec', scope_dept_id: Number(cb.value) });
-          });
-        } else {
-          roles.push({ role: 'exec', scope_dept_id: 0 });
-        }
-      }
-      var userid = form.getAttribute('data-userid');
-      var username = form.getAttribute('data-username');
+      var btn = orgForm.querySelector('button[type="submit"]');
+      var strategy = orgForm.querySelector('[name="strategy_dept_id"]').value;
+      var execVal = orgForm.querySelector('[name="exec_dept_id"]').value;
+      if (!strategy) { DB.showError(errEl, '请选择战略经营部'); return; }
       DB.setBusy(btn, true);
       try {
-        await DB.api('PUT', '/api/v1/roles/' + encodeURIComponent(userid), { roles: roles });
-        noticeGo('已更新 ' + username + ' 的角色权限', 'roles');
+        await DB.api('PUT', '/api/v1/org-settings', {
+          strategy_dept_id: Number(strategy),
+          exec_dept_id: execVal ? Number(execVal) : null
+        });
+        noticeGo('已保存组织与权限设置', 'roles');
       } catch (e) {
         DB.setBusy(btn, false);
-        DB.showError(errEl, e.message || '保存失败，请检查角色配置');
+        DB.showError(errEl, e.message || '保存失败，请检查选择');
       }
     });
-  });
+  }
 
   // ---------------- 转交 ----------------
   Array.prototype.forEach.call(document.querySelectorAll('[data-transfer-btn]'), function (btn) {
