@@ -1,0 +1,17 @@
+[Unit]
+Description=Duban reminders
+Requires=duban-pg.service
+After=duban-pg.service
+
+[Service]
+User=duban_user
+WorkingDirectory=/opt/duban
+EnvironmentFile=/etc/duban/env
+Type=oneshot
+ExecStart=/opt/duban/venv/bin/python -m app.jobs reminders
+ProtectSystem=strict
+ReadWritePaths=/var/lib/duban
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077

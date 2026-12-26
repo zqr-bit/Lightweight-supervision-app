@@ -94,10 +94,9 @@ def bootstrap_database() -> None:
     conn = db.get_conn()
     try:
         empty = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] == 0
-        if empty and config.DEV_MODE:
-            conn.close()
+        if empty and config.DEV_MODE and config.DB_BACKEND == "sqlite":
             from . import seed
-            seed.seed_demo(db.get_conn())
+            seed.seed_demo(conn)
     finally:
         try:
             conn.close()

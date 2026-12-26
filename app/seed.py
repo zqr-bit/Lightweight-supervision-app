@@ -256,7 +256,8 @@ def _approve_dept(day, time, note=""):
 def seed_demo(conn) -> None:
     """写入演示数据；已有事项时跳过，避免重复。"""
     global TODAY
-    conn.execute("PRAGMA foreign_keys = ON")
+    if config.DB_BACKEND == "sqlite":
+        conn.execute("PRAGMA foreign_keys = ON")
     existing = conn.execute("SELECT COUNT(*) AS c FROM tasks").fetchone()["c"]
     if existing:
         if conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] == 0:

@@ -1,0 +1,2 @@
+pgserver==0.1.4
+psycopg-pool>=3.3,<4

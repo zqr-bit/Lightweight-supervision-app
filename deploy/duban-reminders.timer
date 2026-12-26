@@ -1,0 +1,8 @@
+[Unit]
+Description=Duban reminders every five minutes
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

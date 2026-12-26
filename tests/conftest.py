@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sys
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def isolated_env(tmp_path_factory):
     """把数据库、附件、消息日志全部指向临时目录，避免污染 data/ 下的本地数据。"""
     root = tmp_path_factory.mktemp("db-test")
     keys = [
-        "DATA_DIR", "DB_PATH", "UPLOAD_DIR", "MESSAGE_LOG_PATH", "APP_ENV", "DEV_MODE",
+        "DB_BACKEND", "PG_TEST", "DATA_DIR", "DB_PATH", "UPLOAD_DIR", "MESSAGE_LOG_PATH", "APP_ENV", "DEV_MODE",
         "SECRET_KEY", "BASE_URL", "WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET",
         "WECOM_CONTACT_SECRET", "MAX_UPLOAD_BYTES", "ALLOWED_UPLOAD_EXTS",
     ]
@@ -44,14 +45,24 @@ def isolated_env(tmp_path_factory):
     config.WECOM_CONTACT_SECRET = ""
     config.MAX_UPLOAD_BYTES = 20 * 1024 * 1024
     config.ALLOWED_UPLOAD_EXTS = set(saved["ALLOWED_UPLOAD_EXTS"])
-    yield root
+    config.DB_BACKEND = "sqlite"
+    config.PG_TEST = None
+    if os.getenv("DUBAN_TEST_PG") == "1":
+        from pg_fixture import cluster
+        with cluster(root) as opts:
+            config.PG_TEST = opts
+            yield root
+    else:
+        yield root
     for k, v in saved.items():
         setattr(config, k, v)
 
 
 @pytest.fixture(autouse=True)
-def fresh_db(isolated_env):
+def fresh_db(isolated_env, request, monkeypatch):
     """每个用例前重置为基础数据（无演示事项）。"""
+    if config.PG_TEST and request.module.__name__.split(".")[-1] != "test_schema_migrate":
+        monkeypatch.setattr(config, "DB_BACKEND", "postgresql")
     db.reset_db(seed_base=True, seed_demo=False)
     from app import wecom
 

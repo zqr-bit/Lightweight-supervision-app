@@ -314,6 +314,8 @@ def test_prod_mode_disables_mock_login_and_requires_wecom(client, monkeypatch):
     r = client.get("/healthz")
     assert r.status_code == 200 and r.json()["dev_mode"] is False and r.json()["env"] == "prod"
 
+    # 仅模拟生产登录策略，数据库仍指向当前测试环境。
+    monkeypatch.setattr(config, "APP_ENV", "dev")
     # 模拟登录入口与提交都关闭，且不会写入会话
     r = client.get("/login")
     assert r.status_code == 403 and "生产环境已关闭模拟登录" in r.text

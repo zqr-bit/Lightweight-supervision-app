@@ -95,3 +95,35 @@ def test_explicit_host_port_flags_override_existing_values(tmp_path):
     assert data["WECOM_SECRET"] == "s"
     text = env_file.read_text(encoding="utf-8")
     assert text.count("BIND_HOST=") == 1 and text.count("BIND_PORT=") == 1
+
+def test_dedicated_units_and_installer():
+    deploy = SCRIPT.parents[1] / "deploy"
+    installer = (deploy / "install.sh").read_text(encoding="utf-8")
+    pg = (deploy / "duban-pg.service").read_text(encoding="utf-8")
+    web = (deploy / "duban.service").read_text(encoding="utf-8")
+    assert "listen_addresses = ''" in installer
+    assert "unix_socket_directories = '/run/duban-pg'" in installer
+    assert "RuntimeDirectory=duban-pg" in pg and "User=duban_pg" in pg
+    assert "User=duban_user" in web and "--host 127.0.0.1 --port 18081" in web
+    assert "SHOW data_directory" in installer
+    assert installer.index("SHOW data_directory") < installer.index("CREATE ROLE")
+    assert installer.index('[[ "$mode" == --install ]]') < installer.index("useradd --system")
+    assert "postgresql.service" not in installer
+    assert "nginx" not in installer
+    assert "enable --now duban-reminders.timer" not in installer
+
+
+def test_package_excludes_local_data(tmp_path):
+    import shutil
+    import tarfile
+
+    root = SCRIPT.parents[1]
+    shutil.copytree(root / "deploy", tmp_path / "deploy")
+    (tmp_path / "app").mkdir()
+    for name in ("main.py", "postgres.sql", ".env", "app.db", "message_log.jsonl"):
+        (tmp_path / "app" / name).touch()
+    subprocess.run([sys.executable, str(tmp_path / "deploy/package.py")], check=True)
+    with tarfile.open(tmp_path / "dist/duban-postgresql.tar.gz") as archive:
+        names = set(archive.getnames())
+    assert {n for n in names if n.startswith("app/")} == {"app/main.py", "app/postgres.sql"}
+    assert {"deploy/duban.service", "deploy/duban-pg.service", "deploy/install.sh"} <= names

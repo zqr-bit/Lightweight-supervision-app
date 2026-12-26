@@ -11,7 +11,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # 运行环境：dev（本地开发，启用模拟登录与模拟消息）/ prod（生产，关闭模拟能力）
 APP_ENV = os.environ.get("APP_ENV", "dev").strip().lower()
-DEV_MODE = APP_ENV != "prod"
+if APP_ENV not in {"prod", "dev"}:
+    raise RuntimeError("Expected APP_ENV=dev or prod")
+DEV_MODE = APP_ENV == "dev"
+DB_BACKEND = "sqlite" if DEV_MODE else "postgresql"
+PG_TEST = None  # Only injected by pytest. No external DSN overrides.
+if not DEV_MODE and not os.environ.get("APP_SECRET", "").strip():
+    raise RuntimeError("Production requires APP_SECRET")
 
 # 会话签名密钥：生产环境必须通过 APP_SECRET 设置
 SECRET_KEY = os.environ.get(

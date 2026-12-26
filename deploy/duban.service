@@ -1,0 +1,20 @@
+[Unit]
+Description=Duban
+Requires=duban-pg.service
+After=duban-pg.service
+
+[Service]
+User=duban_user
+WorkingDirectory=/opt/duban
+EnvironmentFile=/etc/duban/env
+ExecStart=/opt/duban/venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 18081 --no-access-log
+Restart=on-failure
+ProtectSystem=strict
+ReadWritePaths=/var/lib/duban
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

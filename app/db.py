@@ -1,4 +1,4 @@
-"""SQLite 连接、事务、建表初始化与附件存储。
+"""PostgreSQL / SQLite 连接、事务、建表初始化与附件存储。
 
 命令行：
     python -m app.db init [--seed]   # 建表；--seed 同时写入本地演示数据（仅开发环境）
@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
 import sys
@@ -41,8 +42,13 @@ _INDEX_SQL = [
 ]
 
 
-def get_conn() -> sqlite3.Connection:
+def get_conn():
     """每次请求一个连接；autocommit 模式，写事务统一用 tx() 显式开启。"""
+    if config.DB_BACKEND == "postgresql":
+        from .postgres import Connection
+        return Connection()
+    if config.DB_BACKEND != "sqlite" or config.APP_ENV == "prod":
+        raise RuntimeError("Invalid database backend")
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     # check_same_thread=False：FastAPI 的同步依赖与 async 路由可能运行在不同线程，
     # 每个请求仍是独立连接，写操作统一通过 BEGIN IMMEDIATE 串行化。
@@ -55,6 +61,13 @@ def get_conn() -> sqlite3.Connection:
 @contextmanager
 def tx(conn: sqlite3.Connection, immediate: bool = True):
     """写事务：默认 BEGIN IMMEDIATE，串行化少量并发写入。"""
+    if config.DB_BACKEND == "postgresql":
+        with conn.raw.transaction():
+            if immediate:
+                # Serialize numbering and stage transitions across workers.
+                conn.execute("SELECT pg_advisory_xact_lock(18081001)")
+            yield conn
+        return
     conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
@@ -158,6 +171,8 @@ def _schema_needs_rebuild(conn: sqlite3.Connection) -> bool:
 
 def migrate_db(conn: sqlite3.Connection | None = None) -> None:
     """把旧库升级到当前约束；新库在 schema.sql 建表后也会走到这里（幂等）。"""
+    if config.DB_BACKEND != "sqlite":
+        raise RuntimeError("SQLite migration only")
     own = conn is None
     if own:
         conn = get_conn()
@@ -223,6 +238,15 @@ def init_db() -> None:
     config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_conn()
     try:
+        if config.DB_BACKEND == "postgresql":
+            with tx(conn):
+                conn.raw.execute(SCHEMA_PATH.with_name("postgres.sql").read_text(encoding="utf-8"))
+                if not config.DEV_MODE and not conn.execute("SELECT 1 FROM task_types LIMIT 1").fetchone():
+                    from .seed import TASK_TYPES
+                    for name, rule in TASK_TYPES:
+                        conn.execute("INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, 1)",
+                                     (name, json.dumps(rule, ensure_ascii=False)))
+            return
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA journal_mode = WAL")
         migrate_db(conn)
@@ -245,20 +269,33 @@ def _clear_uploads() -> None:
 
 def reset_db(seed_base: bool = True, seed_demo: bool = False) -> None:
     """清空全部表与附件，重新建表；可按需写入基础组织或演示数据。"""
-    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = get_conn()
-    try:
-        conn.execute("PRAGMA foreign_keys = OFF")
-        with tx(conn):
-            for table in _TABLES_IN_DROP_ORDER:
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            try:
-                conn.execute("DELETE FROM sqlite_sequence")
-            except sqlite3.OperationalError:
-                pass
-        conn.execute("PRAGMA foreign_keys = ON")
-    finally:
-        conn.close()
+    if not config.DEV_MODE or config.APP_ENV == "prod":
+        raise RuntimeError("Production reset forbidden")
+    if config.DB_BACKEND == "postgresql":
+        if config.PG_TEST is None:
+            raise RuntimeError("Temporary cluster required")
+        init_db()
+        conn = get_conn()
+        try:
+            with tx(conn):
+                conn.execute("TRUNCATE " + ", ".join(_TABLES_IN_DROP_ORDER) + " RESTART IDENTITY")
+        finally:
+            conn.close()
+    else:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        conn = get_conn()
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            with tx(conn):
+                for table in _TABLES_IN_DROP_ORDER:
+                    conn.execute(f"DROP TABLE IF EXISTS {table}")
+                try:
+                    conn.execute("DELETE FROM sqlite_sequence")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute("PRAGMA foreign_keys = ON")
+        finally:
+            conn.close()
     _clear_uploads()
     for p in (config.MESSAGE_LOG_PATH,):
         try:
@@ -341,7 +378,7 @@ def _main(argv=None) -> int:
             finally:
                 conn.close()
             return 0
-        print(f"数据库表初始化完成：{config.DB_PATH}")
+        print(f"数据库表初始化完成：{config.DB_PATH if config.DB_BACKEND == 'sqlite' else 'duban_db'}")
         return 0
 
     if args.cmd == "seed":

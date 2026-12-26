@@ -1,0 +1,4 @@
+
+deploy/*.service text eol=lf
+deploy/*.timer text eol=lf
+deploy/*.sh text eol=lf

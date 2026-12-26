@@ -64,9 +64,8 @@ def test_minutes_upload_only_admin_and_filename_sanitized(client):
     assert body["name"] == "周例会纪要.txt"  # 目录部分被去掉
     assert body["size"] == len("会议内容".encode("utf-8"))
     # 文件保存在私有 uploads 目录，文件名使用随机 storage_key
-    import sqlite3
-    c = sqlite3.connect(str(config.DB_PATH))
-    key = c.execute("SELECT storage_key FROM files WHERE id = ?", (body["file_id"],)).fetchone()[0]
+    c = db.get_conn()
+    key = c.execute("SELECT storage_key FROM files WHERE id = ?", (body["file_id"],)).fetchone()["storage_key"]
     c.close()
     assert key.endswith(".txt") and "/" not in key and ".." not in key
     assert (config.UPLOAD_DIR / key).is_file()
@@ -163,9 +162,8 @@ def test_source_minutes_visible_only_to_related_users(client, conn):
 def test_file_missing_on_disk_returns_404(client, conn):
     tid = _working_task(conn)
     fid = workflow.create_file(conn, "wangfang", "验收单.txt", b"data", "proof", task_id=tid)["file_id"]
-    import sqlite3
-    c = sqlite3.connect(str(config.DB_PATH))
-    key = c.execute("SELECT storage_key FROM files WHERE id = ?", (fid,)).fetchone()[0]
+    c = db.get_conn()
+    key = c.execute("SELECT storage_key FROM files WHERE id = ?", (fid,)).fetchone()["storage_key"]
     c.close()
     (config.UPLOAD_DIR / key).unlink()
     login(client, "zhangwei")

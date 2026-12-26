@@ -1,0 +1,22 @@
+[Unit]
+Description=Duban private PostgreSQL
+After=local-fs.target
+
+[Service]
+Type=notify
+User=duban_pg
+Group=duban_user
+RuntimeDirectory=duban-pg
+RuntimeDirectoryMode=0750
+ExecStart=@POSTGRES@ -D /var/lib/duban-pg
+KillSignal=SIGINT
+KillMode=mixed
+Restart=on-failure
+ProtectSystem=strict
+ReadWritePaths=/var/lib/duban-pg /run/duban-pg
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1070,7 +1070,7 @@ def _parse_date_field(value, field: str) -> date:
 def _next_task_code(conn, day: date) -> str:
     year = day.year
     prefix = f"DB-{year}-"
-    row = conn.execute("SELECT MAX(code) AS m FROM tasks WHERE code LIKE ?", (prefix + "%",)).fetchone()
+    row = conn.execute("SELECT code AS m FROM tasks WHERE code LIKE ? ORDER BY length(code) DESC, code DESC LIMIT 1", (prefix + "%",)).fetchone()
     seq = 0
     if row and row["m"]:
         try:
@@ -1084,10 +1084,10 @@ def _insert_event(conn, task_id: int, action: str, actor_id: str, note: str,
                   from_stage: str | None, to_stage: str | None, now: datetime) -> int:
     cur = conn.execute(
         """INSERT INTO events (task_id, action, actor_id, note, from_stage, to_stage, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id""",
         (task_id, action, actor_id, note, from_stage, to_stage, to_iso(now)),
     )
-    return int(cur.lastrowid)
+    return int(cur.fetchone()["id"])
 
 
 def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: str, content: str,
@@ -1287,12 +1287,12 @@ def _insert_new_task(conn, actor_id: str, actor_name: str, v: dict, now: datetim
         """INSERT INTO tasks (code, title, description, type_id, source, source_file_id,
                               occurred_on, due_on, owner_dept_id, reviewer_id, assignee_id,
                               stage, created_by, created_at, closed_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_assign', ?, ?, NULL, 1)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending_assign', ?, ?, NULL, 1) RETURNING id""",
         (code, v["title"], v["description"], v["type_id"], v["source"], v["source_file_id"],
          v["occurred_on"].isoformat(), v["due_on"].isoformat(), v["owner_dept_id"],
          v["reviewer"]["userid"], actor_id, to_iso(now)),
     )
-    task_id = int(cur.lastrowid)
+    task_id = int(cur.fetchone()["id"])
     for hid in v["helper_ids"]:
         conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
     ev_note = f"建单并派发至{v['owner_name']}，审核人：{v['reviewer']['name']}"
@@ -2154,10 +2154,10 @@ def create_task_type(conn, actor_id: str, data: dict) -> dict:
         if dup:
             raise AppError(422, "VALIDATION_ERROR", "类型名称已存在")
         cur = conn.execute(
-            "INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, ?)",
+            "INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, ?) RETURNING id",
             (name, json.dumps(rule, ensure_ascii=False), active),
         )
-        row = conn.execute("SELECT * FROM task_types WHERE id = ?", (cur.lastrowid,)).fetchone()
+        row = conn.execute("SELECT * FROM task_types WHERE id = ?", (cur.fetchone()["id"],)).fetchone()
     return task_type_to_dict(row)
 
 
@@ -2320,10 +2320,10 @@ def create_file(conn, uploader_id: str, filename: str, content: bytes, purpose: 
     with db.tx(conn):
         cur = conn.execute(
             """INSERT INTO files (storage_key, name, uploader_id, purpose, task_id, size, content_type, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
             (storage_key, name, uploader_id, purpose, task_id_int, len(content), content_type or "", to_iso(now)),
         )
-        file_id = int(cur.lastrowid)
+        file_id = int(cur.fetchone()["id"])
     return {"file_id": file_id, "name": name, "size": len(content)}
 
 

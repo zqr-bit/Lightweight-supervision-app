@@ -3,6 +3,8 @@
 # 只读写安装目录（默认 /opt/duban）。不改系统服务，不改安装目录以外的文件。
 # 打包后的自解文件会在本文件末尾附加载荷；脚本头最后在标记前退出。
 set -euo pipefail
+echo '旧版 SQLite 部署入口已停用。请参阅 deploy/README.md。' >&2
+exit 2
 
 INSTALL_DIR="/opt/duban"
 BIND_HOST="127.0.0.1"

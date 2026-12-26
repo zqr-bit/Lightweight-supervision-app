@@ -1,6 +1,6 @@
 # 金开新能 · 经营督办（轻量级 Web 应用）
 
-把会议纪要里的重点工作变成「有人办、有期限、有证明、有人审、能统计」的闭环事项。技术栈：Python + FastAPI + SQLite + Jinja2 + 原生 JS，无前端构建、无第三方 CDN，VS Code 本地即可运行。
+把会议纪要里的重点工作变成「有人办、有期限、有证明、有人审、能统计」的闭环事项。技术栈：Python + FastAPI + PostgreSQL（开发用 SQLite） + Jinja2 + 原生 JS，无前端构建、无第三方 CDN，VS Code 本地即可运行。
 
 ## 1. 快速开始
 
@@ -50,7 +50,7 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 ├─ app/
 │  ├─ main.py          页面路由 + /api/v1 接口 + 会话/鉴权/错误处理
 │  ├─ workflow.py      业务核心：状态机、权限、列表/详情/统计/提醒规则、配置项读写
-│  ├─ db.py            SQLite 连接与事务、建表/种子/重置、附件存储
+│  ├─ db.py            双数据库连接与事务、建表/种子/重置、附件存储
 │  ├─ schema.sql       表结构
 │  ├─ seed.py          组织机构与演示数据
 │  ├─ jobs.py          提醒生成与消息派发（事务性发件箱）、通讯录同步入口
@@ -73,7 +73,7 @@ python -m app.jobs sync-org               # 同步企业微信通讯录（需配
 | --- | --- | --- |
 | `APP_ENV` | `dev` | `prod` 关闭模拟登录、模拟消息、演示数据写入 |
 | `APP_SECRET` | 开发默认值 | 会话 Cookie 签名密钥，**生产必须设置** |
-| `DATA_DIR` | `./data` | 数据库、附件、消息日志目录（不对外公开） |
+| `DATA_DIR` | `./data` | 附件目录，开发时也存放 SQLite 和模拟消息日志 |
 | `APP_BASE_URL` | `http://127.0.0.1:8000` | 拼消息里的填写 / 审核 / 统计落地链接 |
 | `MAX_UPLOAD_MB` | `20` | 单个附件大小上限 |
 | `SAMPLES_DIR` | `./samples` | 内置示例纪要目录 |
@@ -122,7 +122,7 @@ python -m pytest -q        # 含库约束迁移、改派/更正/作废、分管�
 | `tests/test_admin_actions.py` | 管理员权限边界（不可代派）、改派审核人、更正/作废、分管高管、详情提交时间 |
 | `tests/test_schema_migrate.py` | 旧库清洗后补齐外键与 CHECK |
 | `tests/test_db_cli.py` | `grant-admin` 授予首位管理员（幂等，不存在/停用成员拒绝） |
-| `tests/test_linux_deploy_script.py` | 部署脚本 env 合并：升级保留企微/域名/自定义端口，只强制 `APP_ENV=prod` |
+| `tests/test_linux_deploy_script.py` | 旧版 SQLite 部署脚本 env 合并：升级保留企微/域名/自定义端口，只强制 `APP_ENV=prod` |
 | `tests/test_frontend_interaction.py` | 建单步骤、中文文件选择控件、统计日说明、移动端主按钮 |
 | `tests/test_stats.py` | 统计口径（到期/闭环/按时/超期/未到期）、as_of 回看、部门归属不重复、可见范围 |
 | `tests/test_reminders.py` | 周期规则校验、去重、失败退避、销号停发、消息通知 |
@@ -152,36 +152,8 @@ python scripts/take_screenshots.py
 - 接口文档：`docs/接口文档.md`（页面路由、`/api/v1` 全部接口、状态机动作、错误码）。
 - 待联调清单：`docs/待联调清单.md`（企微 OAuth/通讯录/消息/回调、纪要解析服务、定时任务、HTTPS 与密钥、数据备份等，均已在代码中标记）。
 
-## 8. Linux 迁移（单脚本）
+## 8. Linux 生产部署
 
-默认安装到 `/opt/duban`，只监听 `127.0.0.1:8000`。先做 dry-run，确认检查通过后再安装。安装目录若已存在且非空，必须加 `--upgrade`。脚本不会改安装目录以外的文件，也不会改 systemd / nginx / 系统账号。
+使用 [督办独立部署说明](deploy/README.md)。生产使用独立 PostgreSQL 实例，开发保留 SQLite。旧版 scripts/linux-migrate.sh 和 duban-deploy-v1.0.0.sh 仅供历史版本查阅，不适用于当前生产版。
 
-从源码检查：
-
-```bash
-bash scripts/linux-migrate.sh --dry-run
-```
-
-生成可上传一次的自解包文件：
-
-```bash
-bash scripts/linux-migrate.sh --pack
-```
-
-在目标机上先检查、再安装：
-
-```bash
-bash scripts/duban-deploy-v1.0.0.sh --dry-run
-bash scripts/duban-deploy-v1.0.0.sh
-```
-
-Linux 安装以 `APP_ENV=prod` 运行，不写入演示数据，并关闭无密码模拟登录。本地开发仍按上文默认 `APP_ENV=dev`。公网域名和企业微信密钥尚未配置时，`APP_BASE_URL`、`WECOM_*` 保持未设置。企业微信登录要等域名和密钥配好后才可用。升级会写入新的版本目录并保留上一版本，检查失败时回滚。
-
-安装后的配置与运维（`/opt/duban` 下）：
-
-| 操作 | 命令 / 位置 |
-| --- | --- |
-| 运行配置 | 编辑 `/opt/duban/env`（`APP_BASE_URL`、`WECOM_*`、`MAX_UPLOAD_MB` 等），重启 `bin/stop.sh && bin/start.sh` 生效 |
-| 管理命令 | `bin/run.sh app.jobs sync-org`、`bin/run.sh app.jobs reminders`、`bin/run.sh app.db grant-admin <userid>`（自动读取 env、定位当前版本目录，以 `APP_ENV=prod` 执行） |
-| 首次授权首位管理员 | 配置企微并 `bin/run.sh app.jobs sync-org` 同步通讯录后，执行 `bin/run.sh app.db grant-admin <企微userid>` 授予首位督办管理员；再由该管理员在「配置 → 组织与权限」确认战略经营部与高管部门（只读全公司）。其余权限（战略经营部成员建单派发、部门负责人指派审核、经办人、高管只读）均按通讯录成员关系自动推导，无需逐人配置 |
-| 升级 | 上传新自解包脚本，`--upgrade` 安装：写入新的 `releases/<版本-时间戳>` 目录并保留上一版本；健康检查或站点检查失败时自动切回上一版本并重启旧服务。已有 `env` 中的企微密钥、域名、自定义端口等配置会保留，仅强制 `APP_ENV=prod` |
+本地完整测试默认使用 SQLite。要测试 PostgreSQL，先安装 requirements.txt 和 requirements-pg-test.txt，再设置 DUBAN_TEST_PG=1 并运行 python -m pytest -q。测试会启动只监听本机随机端口的临时实例，结束后自动停止。旧 SQLite 迁移用例始终使用临时 SQLite。

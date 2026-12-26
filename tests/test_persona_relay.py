@@ -104,7 +104,7 @@ def test_persona_relay(client, conn, late, returns):
     totals = as_user(executive).get("/api/v1/stats").json()["totals"]
     assert (totals["expired"], totals["closed"], totals["on_time"], totals["overdue_closed"]) == (1, 1, int(not late), int(late))
     assert as_user(final).post("/api/v1/jobs/reminders").json()["planned"] == 0
-    assert conn.execute("SELECT COUNT(*) FROM events WHERE task_id=?", (tid,)).fetchone()[0] == version
+    assert conn.execute("SELECT COUNT(*) AS n FROM events WHERE task_id=?", (tid,)).fetchone()["n"] == version
     for uid in (creator, manager, worker, helper, final):
         assert title in as_user(uid).get("/?tab=closed").text, uid
     assert as_user(final).get("/api/v1/tasks?mine=1").json()["total"] == 1
