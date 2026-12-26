@@ -324,6 +324,15 @@ def reviewer_candidates(conn, dept_id: int) -> list[dict]:
     return members
 
 
+def helper_recipients(conn, dept_id: int) -> list[dict]:
+    """协办只知会，允许同部门多位负责人同时接收。"""
+    leaders = [m for m in dept_members(conn, dept_id) if m["is_leader"]]
+    if leaders:
+        return leaders
+    designated = resolve_reviewer(conn, dept_id)
+    return [designated] if designated else []
+
+
 def resolve_reviewer(conn, dept_id: int) -> dict | None:
     """确定部门审核人（主办负责人）：
     1) 部门恰有一位在职负责人 -> 该负责人；
@@ -412,7 +421,7 @@ def visibility_clause(conn, user: dict) -> tuple[str, list]:
 def related_clause(conn, user: dict) -> tuple[str, list]:
     """与本人有关的事项：本人是审核人/经办人/建单人，或本人负责（含指定审核）的部门主办/协办。
 
-    战略经营部管理员额外看到全部待派发与待复核事项，便于督办，不依赖是否本人建单。
+    战略经营部管理员还可见全部待派发、待复核事项及本人实际经手的事项。
     """
     depts = sorted(set(user["managed_dept_ids"]) | set(user["exec_scopes"]))
     ors = ["t.reviewer_id = ?", "t.assignee_id = ?", "t.created_by = ?"]
@@ -425,7 +434,9 @@ def related_clause(conn, user: dict) -> tuple[str, list]:
         params.extend(depts)
     sql = "(" + " OR ".join(ors) + ")"
     if user.get("is_admin"):
-        sql = f"({sql} OR t.stage IN ('pending_assign', 'final_review'))"
+        sql = (f"({sql} OR t.stage IN ('pending_assign', 'final_review') "
+               "OR EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id AND e.actor_id=?))")
+        params.append(user["userid"])
     return sql, params
 
 
@@ -944,7 +955,7 @@ BUCKET_SQL = {
     "closed": "t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of",
     "on_time": ("t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of "
                 "AND substr(t.closed_at, 1, 10) <= t.due_on"),
-    "overdue_open": ("t.stage != 'cancelled' AND t.due_on <= :as_of AND NOT (t.stage = 'closed' "
+    "overdue_open": ("t.stage != 'cancelled' AND t.due_on < :as_of AND NOT (t.stage = 'closed' "
                      "AND substr(t.closed_at, 1, 10) <= :as_of)"),
     "late_closed": ("t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of "
                     "AND substr(t.closed_at, 1, 10) > t.due_on"),
@@ -1003,6 +1014,13 @@ def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None
             except ValueError:
                 raise AppError(422, "VALIDATION_ERROR", "as_of 日期格式应为 YYYY-MM-DD")
         where.append(BUCKET_SQL[bucket])
+        if bucket != "overdue":
+            where.append("t.occurred_on <= :as_of")
+            # 统计清单按主办部门归属，普通台账仍展示有权查看的协办事项。
+            scope = stats_scope_depts(conn, user)
+            if scope:
+                slots = ",".join("?" * len(scope))
+                where.append(_bind_named(f"t.owner_dept_id IN ({slots})", scope, named))
         named["as_of"] = as_of_date.isoformat()
     where_sql = " WHERE " + " AND ".join(where)
     total = conn.execute(f"SELECT COUNT(*) AS c FROM tasks t{where_sql}", named).fetchone()["c"]
@@ -1114,10 +1132,13 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
 
     if action == "create":
         send(task["reviewer_id"], "assign_todo", "新事项已派发，请指定经办人。")
+        notified = {task["reviewer_id"]}
         for hid in get_helper_dept_ids(conn, task_id):
-            rv = resolve_reviewer(conn, hid)
-            if rv and rv["userid"] != task["reviewer_id"]:
-                send(rv["userid"], "helper_notice", "协办事项已派发，请知悉并配合落实。")
+            for member in helper_recipients(conn, hid):
+                uid = member["userid"]
+                if uid not in notified:
+                    send(uid, "helper_notice", "【协办知会】仅供知悉，无需办理或回复。")
+                    notified.add(uid)
     elif action == "assign":
         send(task["assignee_id"], "assigned", "已指派您为经办人，请按期填报进度。")
     elif action == "transfer":
@@ -1530,6 +1551,8 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 if not owner or owner_dept_id == ROOT_DEPT_ID:
                     raise AppError(422, "VALIDATION_ERROR", "主办部门不存在或不可选")
                 if owner_dept_id != task["owner_dept_id"]:
+                    if stage not in ("pending_assign", "working"):
+                        raise AppError(409, "STAGE_CONFLICT", "审核中不能变更主办部门，请先由当前审核人退回。")
                     owner_changed = True
                     updates["owner_dept_id"] = owner_dept_id
                     changes.append("主办部门")
@@ -1621,7 +1644,22 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         for fid in link_files:
             conn.execute("INSERT INTO event_files (event_id, file_id) VALUES (?, ?)", (event_id, fid))
 
-        # 销号 / 作废即停：取消该事项此前尚未发出的全部通知（本次动作新产生的通知随后写入）
+        # 更换责任人后，即使阶段未变，也不能继续向原办理人投递旧待办。
+        for field in ("assignee_id", "reviewer_id"):
+            if field in updates and task.get(field) and task[field] != updates[field]:
+                conn.execute(
+                    """UPDATE notifications SET status='cancelled', last_error='recipient_changed',
+                       dedup_key=dedup_key || ':cancelled:' || id
+                       WHERE task_id=? AND recipient_id=? AND status IN ('pending','failed')""",
+                    (task_id, task[field]),
+                )
+        if "due_on" in updates:
+            conn.execute(
+                """UPDATE notifications SET status='cancelled', last_error='due_changed',
+                       dedup_key=dedup_key || ':cancelled:' || id
+                   WHERE task_id=? AND kind IN ('remind_regular','remind_upcoming','remind_overdue')
+                   AND status IN ('pending','failed')""", (task_id,)
+            )
         if action in ("approve_final", "cancel"):
             conn.execute(
                 """UPDATE notifications SET status = 'cancelled', last_error = ?
@@ -1856,7 +1894,7 @@ def _rate_text(value: float | None) -> str:
 
 def _empty_acc() -> dict:
     return {"tasks": 0, "expired": 0, "closed": 0, "on_time": 0, "closed_any": 0,
-            "submitted_on_time": 0}
+            "submitted_on_time": 0, "overdue_open": 0}
 
 
 def _acc_task(acc: dict, t: dict, as_of: date) -> None:
@@ -1868,6 +1906,8 @@ def _acc_task(acc: dict, t: dict, as_of: date) -> None:
     expired = due <= as_of
     if expired:
         acc["expired"] += 1
+        if due < as_of and (closed_date is None or closed_date > as_of):
+            acc["overdue_open"] += 1
         if closed_date is not None and closed_date <= as_of:
             acc["closed"] += 1
             if closed_date <= due:
@@ -1888,7 +1928,7 @@ def _acc_finalize(acc: dict) -> dict:
     return {
         **acc,
         "overdue_closed": c - o,
-        "overdue_open": e - c,
+        "due_today_open": e - c - acc["overdue_open"],
         "not_due": acc["tasks"] - e,
         "closed_all": acc["closed_any"],
         "in_progress": acc["tasks"] - acc["closed_any"],
@@ -1920,8 +1960,8 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
     else:
         as_of_date = today_bj()
 
-    where = ["t.stage != 'cancelled'"]
-    params: list = []
+    where = ["t.stage != 'cancelled'", "t.occurred_on <= ?"]
+    params: list = [as_of_date.isoformat(), as_of_date.isoformat()]
     if dept_id:
         where.append("t.owner_dept_id = ?")
         params.append(int(dept_id))
@@ -1938,7 +1978,7 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
         """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
                   d.name AS dept_name, d.sort AS dept_sort, tt.name AS type_name,
                   (SELECT MAX(e.created_at) FROM events e
-                   WHERE e.task_id = t.id AND e.action = 'submit_close') AS last_submit_close_at
+                   WHERE e.task_id = t.id AND e.action = 'submit_close' AND substr(e.created_at, 1, 10) <= ?) AS last_submit_close_at
            FROM tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
            JOIN task_types tt ON tt.id = t.type_id
            WHERE """ + " AND ".join(where),

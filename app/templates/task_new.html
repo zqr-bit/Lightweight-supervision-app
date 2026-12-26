@@ -78,6 +78,7 @@
   var types = {{ types|tojson }};
   var depts = {{ depts|tojson }};
   var samples = {{ samples|tojson }};
+  var helperNames = {{ helper_names|tojson }};
   var reviewerMap = {{ reviewer_json|tojson }};
   var maxMb = {{ max_mb }};
   var todayIso = {{ today_iso|tojson }};
@@ -196,7 +197,7 @@
         '<label class="field"><span>事项产生时间 *</span><input class="input" type="date" data-field="occurred_on"></label>' +
         '<label class="field"><span>截止日期 *</span><input class="input" type="date" data-field="due_on"></label>' +
         '<label class="field"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select></label>' +
-        '<div class="field"><span>协办部门（可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
+        '<div class="field"><span>协办部门（可多选，仅知会负责人，无需办理）</span><div class="chip-group">' + helperChips + '</div></div>' +
         '<div class="field field-full"><div class="reviewer-hint" data-role="reviewer"></div></div>' +
         '<label class="field field-full"><span>事项描述</span><textarea class="textarea" data-field="description" rows="3" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea></label>' +
       '</div>';
@@ -298,12 +299,15 @@
     var list = items.filter(function (it) { return it.enabled; });
     var rows = list.map(function (it, n) {
       var rv = reviewerMap[String(it.owner_dept_id)];
-      var helpers = it.helper_dept_ids.map(deptName).filter(Boolean);
+      var helpers = it.helper_dept_ids.map(function (id) {
+        var names = helperNames[String(id)] || [];
+        return deptName(id) + '（' + (names.length ? names.join('、') : '未配置负责人，无法知会') + '）';
+      });
       return '<div class="confirm-row">' +
         '<div class="confirm-main">' +
           '<div class="confirm-title"><span class="confirm-no">' + (n + 1) + '</span>' + DB.escapeHtml(String(it.title || '').trim()) + '</div>' +
           '<div class="confirm-meta">' + DB.escapeHtml(typeName(it.type_id)) + ' · 主办 ' + DB.escapeHtml(deptName(it.owner_dept_id)) +
-            (helpers.length ? ' · 协办 ' + DB.escapeHtml(helpers.join('、')) : '') +
+            (helpers.length ? ' · 仅知会 ' + DB.escapeHtml(helpers.join('、')) : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
         '</div>' +
         '<div class="confirm-reviewer">派发至：' + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +

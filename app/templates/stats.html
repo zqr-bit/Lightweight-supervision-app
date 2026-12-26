@@ -79,7 +79,7 @@
   <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('overdue_open') }}">
     <span class="kpi-label">超期推进中</span>
     <span class="kpi-value">{{ t.overdue_open }}</span>
-    <span class="kpi-hint kpi-danger">已到期仍未销号</span>
+    <span class="kpi-hint kpi-danger">已过截止日，另有 {{ t.due_today_open }} 项当天到期未销号</span>
   </a>
   <a class="kpi kpi-sm kpi-link" href="{{ ledger_url('not_due') }}">
     <span class="kpi-label">尚未到期</span>

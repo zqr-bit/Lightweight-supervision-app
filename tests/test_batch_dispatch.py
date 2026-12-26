@@ -142,3 +142,31 @@ def test_new_task_page_supports_batch_review_and_dispatch(client):
     assert "核对事项清单" in html and "批量派发" in html
     assert "采用此条" not in html
     logout(client)
+
+
+def test_copy_multiple_helper_leaders_without_todo(client, conn):
+    # 赵敏同时负责两个协办部门，电力营销部另有第二名负责人。
+    conn.execute("UPDATE memberships SET is_leader=1 WHERE userid='sunhao' AND dept_id=12")
+    conn.execute("INSERT INTO memberships(userid,dept_id,is_leader) VALUES ('zhaomin',13,1)")
+    login(client, "liuyang")
+    page = client.get("/tasks/new")
+    assert "未配置负责人，无法知会" in page.text
+    assert page.context["helper_names"]["10"] == []
+    result = client.post("/api/v1/tasks", json=_item(helper_dept_ids=[12, 13]))
+    assert result.status_code == 201
+    tid = result.json()["id"]
+    rows = conn.execute(
+        "SELECT * FROM notifications WHERE task_id=? AND kind='helper_notice'", (tid,)
+    ).fetchall()
+    assert sorted(row["recipient_id"] for row in rows) == ["sunhao", "wuqiang", "zhaomin"]
+    for row in rows:
+        logout(client)
+        login(client, row["recipient_id"])
+        assert row["status"] == "sent" and "无需办理或回复" in row["content"]
+        assert "无需办理或回复" in client.get(row["link"]).text
+        assert not client.get("/").context["items"]
+        assert client.get("/?tab=related").context["items"][0]["id"] == tid
+        assert not client.get(f"/api/v1/tasks/{tid}").json()["allowed_actions"]
+        assert client.post(f"/api/v1/tasks/{tid}/actions", json={
+            "action": "assign", "version": 1, "assignee_id": "wangfang"
+        }).status_code == 403

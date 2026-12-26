@@ -252,3 +252,24 @@ def test_ledger_bucket_filter_and_visibility(client, conn, dataset):
     r = client.get(f"/api/v1/tasks/{dataset['F']}")
     assert r.status_code == 403 and r.json()["code"] == "FORBIDDEN"
     assert client.get(f"/tasks/{dataset['F']}").status_code == 403
+
+
+def test_due_day_and_future_items_match_drilldown(conn):
+    _new(conn, "今天截止", "2026-11-20")
+    _new(conn, "未来事项", "2026-12-01", occurred="2026-11-22")
+    admin = workflow.user_context(conn, "zhangwei")
+    for day, overdue in [("2026-11-20", 0), ("2026-11-21", 1)]:
+        stats = workflow.compute_stats(conn, as_of=day)
+        total = stats["totals"]
+        assert total["tasks"] == total["expired"] == 1
+        assert total["overdue_open"] == stats["status_counts"]["overdue_open"] == overdue
+        assert total["due_today_open"] == 1 - overdue
+        for bucket in ("overdue_open", "not_due"):
+            assert workflow.list_tasks(conn, admin, bucket=bucket, as_of=day)["total"] == total[bucket]
+
+
+def test_stats_drilldown_excludes_helper_only_but_regular_ledger_keeps_it(conn, dataset):
+    leader = workflow.user_context(conn, "liqiang")
+    result = workflow.list_tasks(conn, leader, bucket="not_due", as_of="2026-11-30")
+    assert [t["id"] for t in result["items"]] == [dataset["D"]]
+    assert dataset["F"] in {t["id"] for t in workflow.list_tasks(conn, leader)["items"]}

@@ -558,6 +558,10 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
         "reviewer_json": reviewer_json,
+        "helper_names": {
+            str(d["dept_id"]): [m["name"] for m in workflow.helper_recipients(conn, d["dept_id"])]
+            for d in depts
+        },
         "today_iso": today.isoformat(),
         "default_due": (today + __import__("datetime").timedelta(days=7)).isoformat(),
         "allowed_exts": "PDF、Word(docx)、文本(txt/md)",

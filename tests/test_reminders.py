@@ -256,10 +256,10 @@ def test_final_review_due_overdue_goes_to_admins(conn):
     jobs.generate_reminders(conn, now=dt(2026, 11, 17, 10, 0))
     upcoming = [n for n in _notes(conn, tid) if n["kind"] == "remind_upcoming"]
     assert upcoming
-    assert "zhangwei" in {n["recipient_id"] for n in upcoming}
+    assert {"zhangwei", "wangfang", "liqiang"} <= {n["recipient_id"] for n in upcoming}
     jobs.generate_reminders(conn, now=dt(2026, 11, 21, 10, 0))
     overdue = [n for n in _notes(conn, tid) if n["kind"] == "remind_overdue"]
-    assert "zhangwei" in {n["recipient_id"] for n in overdue}
+    assert {"zhangwei", "wangfang", "liqiang"} <= {n["recipient_id"] for n in overdue}
 
 
 def test_cancel_cmd_never_runs_for_closed_and_repeatable(conn):

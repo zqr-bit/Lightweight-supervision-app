@@ -156,8 +156,9 @@
           <label class="field"><span>标题</span><input class="input" id="amendTitle" maxlength="120" value="{{ t.title }}"></label>
           <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
           <label class="field">
-            <span>主办部门</span>
-            <select class="select" id="amendOwner">
+            {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
+            <span>主办部门{% if owner_locked %}（审核中，变更部门请先退回）{% endif %}</span>
+            <select class="select" id="amendOwner"{% if owner_locked %} disabled{% endif %}>
               {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if d.dept_id == t.owner_dept_id }}>{{ d.name }}</option>{% endfor %}
             </select>
           </label>
@@ -186,7 +187,9 @@
         </details>
         {% endif %}
 
-        {% if not acts %}
+        {% if not acts and user.managed_dept_ids | select('in', t.helper_dept_ids) | list %}
+        <p class="action-lead muted">协办知会 · 仅供知悉，无需办理或回复。</p>
+        {% elif not acts %}
         <p class="action-lead muted">
           {% if t.stage == 'closed' %}事项已复核通过并销号，无需进一步操作。
           {% elif t.stage == 'cancelled' %}事项已作废，无需进一步操作。

@@ -1174,3 +1174,26 @@ def test_api_end_to_end_and_permissions(client, conn):
     r = client.get("/", follow_redirects=False)
     assert r.status_code == 302 and "/auth/wecom/login" in r.headers["location"]
     logout(client)
+
+
+@pytest.mark.parametrize("stage", ["progress_review", "dept_review", "final_review"])
+def test_review_requires_return_before_owner_change(conn, stage):
+    tid = build_task(conn, stage)
+    payload = {"owner_dept_id": 12, "assignee_id": "sunhao"}
+    with pytest.raises(workflow.AppError) as exc:
+        step(conn, tid, "zhangwei", "amend", dt(2026, 11, 19, 9, 0), payload=payload)
+    assert exc.value.status_code == 409
+    reviewer = "zhangwei" if stage == "final_review" else "liqiang"
+    step(conn, tid, reviewer, "reject", dt(2026, 11, 19, 10, 0), note="更正后再提交")
+    step(conn, tid, "zhangwei", "amend", dt(2026, 11, 19, 11, 0), payload=payload)
+    assert workflow.get_task_row_or_404(conn, tid)["reviewer_id"] == "zhaomin"
+
+
+def test_changed_assignment_and_due_cancel_stale_messages(conn):
+    tid = build_task(conn, "working", notify=True)
+    jobs.generate_reminders(conn, now=dt(2026, 11, 19, 10, 0))
+    assert notes(conn, tid, "remind_upcoming")
+    step(conn, tid, "zhangwei", "amend", dt(2026, 11, 19, 11, 0),
+         payload={"due_on": "2026-12-10", "assignee_id": "chenjie"})
+    assert notes(conn, tid, "assigned")[0]["status"] == "cancelled"
+    assert all(n["status"] == "cancelled" for n in notes(conn, tid, "remind_upcoming"))

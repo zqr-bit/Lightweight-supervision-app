@@ -160,11 +160,11 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                     add(rid, "remind_regular", line, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
 
             # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
-            # 待战略经营部复核时，临期/逾期发给在职管理员（可同时保留经办人）
+            # 待复核时额外通知战略经营部，保留经办人和主办负责人
             if task["stage"] == "pending_assign":
                 remind_to = [task["reviewer_id"]]
             elif task["stage"] == "final_review":
-                remind_to = workflow.unique_nonempty(list(admin_ids) + [task["assignee_id"]])
+                remind_to = workflow.unique_nonempty(list(admin_ids) + [task["assignee_id"], task["reviewer_id"]])
             else:
                 remind_to = workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
             due = date.fromisoformat(task["due_on"])
@@ -192,7 +192,7 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                     n -= 1
                     slot_date = due + timedelta(days=n * every)
                 if n >= 1 and now >= at(slot_date, t):
-                    line = f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请尽快办理并申请闭环。"
+                    line = f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请查看当前办理进度。"
                     for rid in remind_to:
                         add(rid, "remind_overdue", line, f"rem:{tid}:overdue:{rid}:{slot_date.isoformat()}")
     return {"planned": created, "scanned": len(rows)}
