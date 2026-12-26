@@ -110,7 +110,7 @@
 <section class="panel">
   <div class="panel-head">
     <h2 class="panel-title">转交清单</h2>
-    <span class="panel-hint">经办人或部门负责人已停用的未办结事项 · 共 {{ transfers|length }} 项</span>
+    <span class="panel-hint">人员调岗、停用或审核职责冲突的未办结事项 · 共 {{ transfers|length }} 项</span>
   </div>
   <div class="panel-body">
     {% if transfers %}
@@ -121,11 +121,11 @@
           <a class="cell-title" href="/tasks/{{ t.id }}">{{ t.title }}</a>
           <div class="cell-sub">{{ t.code }} · {{ t.owner_dept_name }} · 截止 {{ t.due_on }}（{{ t.deadline_text }}）· 原经办人 {{ t.assignee_name or '未指定' }}</div>
           <div class="transfer-tags">
-            {% if t.assignee_inactive %}<span class="tag tag-warn">经办人已停用</span>{% endif %}
-            {% if t.reviewer_inactive %}<span class="tag tag-warn">部门负责人已停用</span>{% endif %}
+            {% if t.assignee_inactive %}<span class="tag tag-warn">{{ "经办人已停用" if t.assignee_disabled else "经办人已调岗" }}</span>{% endif %}
+            {% if t.reviewer_inactive %}<span class="tag tag-warn">{{ "部门负责人已停用" if t.reviewer_disabled else "审核人待交接" }}</span>{% endif %}
           </div>
           {% if t.reviewer_inactive %}
-          <p class="form-hint">部门负责人已停用：请选择主办部门在职成员接任。</p>
+          <p class="form-hint">审核人待交接：请选择主办部门在职成员接任。</p>
           {% endif %}
         </div>
         <div class="transfer-side">

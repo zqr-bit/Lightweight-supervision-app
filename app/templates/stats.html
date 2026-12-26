@@ -2,6 +2,7 @@
 {% block title %}统计分析{% endblock %}
 {% block container_class %} container-wide{% endblock %}
 {% block content %}
+<details class="stats-filter"{% if f_type or f_dept %} open{% endif %}><summary>统计日 {{ f_as_of }} <span>筛选范围</span></summary>
 <form class="filter-bar ledger-filter" method="get" action="/stats">
   <div class="filter-fields">
     <label class="filter-field filter-date">
@@ -27,7 +28,7 @@
       <a class="btn btn-outline" href="/stats">重置</a>
     </div>
   </div>
-</form>
+</form></details>
 
 <section class="kpi-grid" aria-label="核心指标">
   <a class="kpi kpi-link" href="{{ ledger_url('due') }}">
@@ -42,12 +43,12 @@
   </a>
   <div class="kpi">
     <span class="kpi-label">闭环率</span>
-    <span class="kpi-value">{{ t.close_rate_text }}</span>
+    <span class="kpi-value">{{ t.close_rate_text }}</span><progress aria-label="闭环率" max="{{ t.expired or 1 }}" value="{{ t.closed }}"></progress>
     <span class="kpi-hint">已闭环 {{ t.closed }} / 已到期 {{ t.expired }}</span>
   </div>
   <div class="kpi">
     <span class="kpi-label">如期闭环率</span>
-    <span class="kpi-value">{{ t.on_time_rate_text }}</span>
+    <span class="kpi-value">{{ t.on_time_rate_text }}</span><progress aria-label="如期闭环率" max="{{ t.expired or 1 }}" value="{{ t.on_time }}"></progress>
     <span class="kpi-hint">按时闭环 {{ t.on_time }} / 已到期 {{ t.expired }}</span>
   </div>
 </section>

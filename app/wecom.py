@@ -133,12 +133,16 @@ def fetch_org() -> dict:
         parent = d.get("parentid")
         departments.append({
             "dept_id": int(d["id"]),
-            "parent_id": int(parent) if parent not in (None, "", 0) else (0 if d.get("id") == 1 else None),
+            "parent_id": int(parent) if parent not in (None, "", 0) else None,
             "name": str(d.get("name", "")).strip(),
             "sort": int(d.get("order", 0) or 0),
         })
     departments.sort(key=lambda x: (x["sort"], x["dept_id"]))
 
+    visible = {d["dept_id"] for d in departments}
+    for d in departments:
+        if d["parent_id"] not in visible:
+            d["parent_id"] = None
     users: dict[str, dict] = {}
     for dept in departments:
         resp = _request_json(
@@ -169,15 +173,20 @@ def fetch_org() -> dict:
                 main_dept = None
             entry["main_department"] = main_dept
             isleader = int(u.get("isleader", 0) or 0) == 1
-            for did in u.get("department", []) or []:
+            flags = u.get("is_leader_in_dept") or []
+            for index, did in enumerate(u.get("department", []) or []):
                 try:
                     did = int(did)
                 except (TypeError, ValueError):
                     continue
-                if did in [x["dept_id"] for x in entry["departments"]]:
+                if did not in visible:
                     continue
-                # 说明：user/list 的 isleader 仅标识主部门负责人；多部门负责人需联调时核对 is_leader_in_dept
-                entry["departments"].append({"dept_id": did, "is_leader": 1 if (isleader and did == main_dept) else 0})
+                leader = (str(flags[index]) == "1") if index < len(flags) else (isleader and did == main_dept)
+                prev = next((m for m in entry["departments"] if m["dept_id"] == did), None)
+                if prev:
+                    prev["is_leader"] = int(leader or prev["is_leader"])
+                else:
+                    entry["departments"].append({"dept_id": did, "is_leader": int(leader)})
     return {"departments": departments, "users": list(users.values())}
 
 
@@ -186,13 +195,19 @@ def sync_org(conn, now=None) -> dict:
 
     - 部门、成员以企微为准更新（active=1）；
     - 企微中已不存在或停用的成员标记 active=0，保留其历史办理记录，未完事项进入转交清单；
-    - 不修改 roles（管理员授权在应用内维护）；不覆盖已停用但企微仍返回的成员。
+    - 撤销离职及跨部门调出人员的额外授权，交接未完事项。
     """
-    from . import db
-
+    from . import db, workflow, org_changes
+    from .timeutil import now_bj
+    now = now or now_bj()
     org = fetch_org()
+    if not org["departments"] or not org["users"] or not any(u["active"] and u["departments"] for u in org["users"]):
+        raise WecomError("通讯录返回空数据，已保留上次同步结果")
+    if any(not u.get("userid") or u["userid"] == org_changes.SYSTEM for u in org["users"]):
+        raise WecomError("成员标识无效，已保留上次同步结果")
     dept_ids: list[int] = []
     with db.tx(conn):
+        previous = org_changes.snapshot(conn)
         for d in org["departments"]:
             dept_ids.append(d["dept_id"])
             conn.execute(
@@ -225,7 +240,8 @@ def sync_org(conn, now=None) -> dict:
         for uid in existing:
             if uid not in seen:
                 conn.execute("UPDATE users SET active = 0 WHERE userid = ?", (uid,))
-    return {"departments": len(org["departments"]), "users": len(org["users"])}
+        changes = org_changes.reconcile(conn, previous, now)
+    return {"departments": len(org["departments"]), "users": len(org["users"]), **changes}
 
 
 # ---------------------------------------------------------------------------

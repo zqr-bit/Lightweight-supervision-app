@@ -1,6 +1,18 @@
 {% extends "base.html" %}
 {% block title %}{{ status_code }} · {{ error_code }}{% endblock %}
 {% block content %}
+{% if error_code == 'WECOM_NOT_CONFIGURED' %}
+<section class="connect-state">
+  <div class="connect-art"></div>
+  <div class="connect-copy">
+    <span class="connect-label">企业微信登录</span>
+    <h1>登录服务尚未开通</h1>
+    <p>企业微信登录尚未配置，请联系公司督办管理员开通。配置完成后，从企业微信工作台重新进入即可。</p>
+    <a class="btn btn-primary" href="/">重新检查登录状态</a>
+    <details><summary>查看问题编号</summary><code>{{ error_code }}</code></details>
+  </div>
+</section>
+{% else %}
 <section class="panel error-panel">
   <div class="error-code">{{ status_code }}</div>
   <h1 class="error-title">{{ error_message }}</h1>
@@ -27,4 +39,5 @@
     {% endif %}
   </div>
 </section>
+{% endif %}
 {% endblock %}

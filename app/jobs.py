@@ -125,12 +125,11 @@ def _reminder_content(task: dict, line: str, link: str) -> str:
 def generate_reminders(conn, now: datetime | None = None) -> dict:
     """扫描未销号事项，按类型规则生成待发提醒（INSERT OR IGNORE 去重）。返回新增条数。"""
     now = now or now_bj()
-    admin_ids = workflow.list_active_admins(conn)
-    rows = conn.execute(
-        workflow._TASK_SELECT + " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.id"
-    ).fetchall()
+    from . import signatures
     created = 0
     with db.tx(conn):
+        admin_ids = workflow.list_active_admins(conn)
+        rows = conn.execute(workflow._TASK_SELECT + " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.id").fetchall()
         for r in rows:
             task = dict(r)
             try:
@@ -140,9 +139,14 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             created_dt = parse_iso(task["created_at"])
             tid = task["id"]
             last_event = workflow._last_events_map(conn, [tid]).get(tid)
+            waiting = signatures.pending(conn,tid) if task["sign_pending"] else []
+            recipients = [uid for uid in admin_ids if uid not in (task["assignee_id"], task["reviewer_id"])]
 
             def add(recipient: str, kind: str, line: str, dedup_key: str) -> None:
                 nonlocal created
+                if (recipient == task["reviewer_id"] and not task["reviewer_active"]) or (
+                        recipient == task["assignee_id"] and not task["assignee_active"]):
+                    return
                 link = workflow.notification_link(conn, task, recipient, kind, last_event)
                 content = _reminder_content(task, line, link)
                 ok = workflow.enqueue_notification(
@@ -155,8 +159,8 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             # 1) 周期提醒（按类型规则）
             slot = _latest_slot(rule, created_dt, now)
             if slot is not None:
-                line = _regular_line(task)
-                for rid in _regular_recipients(task, admin_ids):
+                line = "事项正在签批，请及时处理。" if waiting else _regular_line(task)
+                for rid in waiting or _regular_recipients(task, recipients):
                     add(rid, "remind_regular", line, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
 
             # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
@@ -167,6 +171,7 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                 remind_to = workflow.unique_nonempty(list(admin_ids) + [task["assignee_id"], task["reviewer_id"]])
             else:
                 remind_to = workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
+            remind_to = workflow.unique_nonempty(remind_to + waiting)
             due = date.fromisoformat(task["due_on"])
             today = now.date()
             t = rule.get("time", "09:00")
@@ -255,6 +260,14 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
                         "UPDATE notifications SET status = 'cancelled', last_error = ? WHERE id = ?",
                         ("task_cancelled" if t and t["stage"] == "cancelled" else "task_closed", n["id"]),
                     )
+                    summary["cancelled"] += 1
+                    continue
+            if n["task_id"] and n["last_error"] != "recipient_changed":
+                member = workflow.user_context(conn, n["recipient_id"])
+                task = workflow._fetch_task_row(conn,n["task_id"])
+                if not member or not task or (not workflow.can_view_task(conn,member,task)
+                        and n["kind"] != "task_amended"):
+                    conn.execute("UPDATE notifications SET status='cancelled',last_error='access_changed' WHERE id=?", (n["id"],))
                     summary["cancelled"] += 1
                     continue
             attempts = int(n["attempts"]) + 1

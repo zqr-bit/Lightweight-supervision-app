@@ -33,7 +33,7 @@ def test_batch_dispatch_creates_all_tasks_in_one_minutes(client, conn):
     items = [
         _item(title="完成 12 月结算单核对", owner_dept_id=11, helper_dept_ids=[12], source_file_id=f["file_id"]),
         _item(title="推进光伏组件验收", owner_dept_id=12, type_id=2, due_on="2026-12-28", source_file_id=f["file_id"]),
-        _item(title="编制年度投资计划", owner_dept_id=17, helper_dept_ids=[10, 11], source_file_id=f["file_id"]),
+        _item(title="编制年度投资计划", owner_dept_id=17, helper_dept_ids=[13, 11], source_file_id=f["file_id"]),
     ]
     r = client.post("/api/v1/tasks/batch", json={"items": items})
     assert r.status_code == 201, r.text
@@ -56,7 +56,7 @@ def test_batch_dispatch_creates_all_tasks_in_one_minutes(client, conn):
     assert h_first == [12]
     h_third = sorted(r["dept_id"] for r in conn.execute(
         "SELECT dept_id FROM task_helpers WHERE task_id = ?", (data["items"][2]["id"],)).fetchall())
-    assert h_third == [10, 11]
+    assert h_third == [11, 13]
 
     for it in data["items"]:
         acts = [r["action"] for r in conn.execute(

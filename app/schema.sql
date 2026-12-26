@@ -143,3 +143,19 @@ CREATE INDEX IF NOT EXISTS idx_notifications_task ON notifications(task_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status, next_try_at);
 CREATE INDEX IF NOT EXISTS idx_files_task ON files(task_id);
 CREATE INDEX IF NOT EXISTS idx_memberships_dept ON memberships(dept_id);
+
+-- Current round only. Decisions and names remain in the event log.
+CREATE TABLE IF NOT EXISTS task_signers (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    userid TEXT NOT NULL REFERENCES users(userid),
+    dept_id INTEGER NOT NULL REFERENCES departments(dept_id),
+    requested_by TEXT NOT NULL REFERENCES users(userid),
+    mode TEXT NOT NULL CHECK (mode IN ('add_sign','countersign')),
+    approved INTEGER NOT NULL DEFAULT 0 CHECK (approved IN (0,1)),
+    PRIMARY KEY(task_id,userid)
+);
+CREATE INDEX IF NOT EXISTS idx_signer_pending ON task_signers(userid,approved);
+
+CREATE TABLE IF NOT EXISTS reviewer_holds (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE
+);

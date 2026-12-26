@@ -7,10 +7,21 @@ from app.timeutil import today_bj
 from conftest import login
 
 
+DEPTS = {
+    11: ("liqiang", "wangfang"), 12: ("zhaomin", "sunhao"),
+    13: ("wuqiang", "zhengshuang"), 14: ("xulei", "heping"),
+    15: ("malin", "gaoyuan"), 16: ("hanbing", "linna"),
+    17: ("chenming", "zhoutao"),
+}
+
+
+@pytest.mark.parametrize("owner", DEPTS)
 @pytest.mark.parametrize("late,returns", [(False, False), (True, True)])
-def test_persona_relay(client, conn, late, returns):
-    creator, manager, worker, helper, executive, final, outsider = (
-        "liuyang", "liqiang", "wangfang", "zhaomin", "fengjun", "zhangwei", "sunhao")
+def test_persona_relay(client, conn, late, returns, owner):
+    helper_dept = owner + 1 if owner < 17 else 11
+    manager, worker = DEPTS[owner]
+    helper, outsider = DEPTS[helper_dept]
+    creator, executive, final = "liuyang", "songtao" if late else "fengjun", "zhangwei"
     actors = (creator, manager, worker, helper, executive, final, outsider)
     cookies = {}
     for uid in actors:
@@ -27,12 +38,19 @@ def test_persona_relay(client, conn, late, returns):
     title = "跨部门经营测算报告"
     body = dict(title=title, description="提交测算证明", source="经营分析会",
                 occurred_on=str(today - timedelta(days=10)), due_on=str(today - timedelta(days=int(late))),
-                type_id=2, owner_dept_id=11, helper_dept_ids=[12])
+                type_id=1 + owner % 4, owner_dept_id=owner, helper_dept_ids=[helper_dept])
     result = as_user(creator).post("/api/v1/tasks", json=body)
     assert result.status_code == 201, result.text
     tid = result.json()["id"]
     api = f"/api/v1/tasks/{tid}"
     version = 1
+    cc = conn.execute("SELECT recipient_id,status FROM notifications WHERE task_id=? AND kind='helper_notice'",
+                      (tid,)).fetchall()
+    assert [(r["recipient_id"], r["status"]) for r in cc] == [(helper, "sent")]
+    assert as_user(manager).get(f"/api/v1/stats?dept_id={helper_dept}").status_code == 403
+    assert as_user(worker).get("/api/v1/stats").status_code == 403
+    assert as_user(manager).post(api + "/actions", json=dict(action="assign", version=1,
+                                assignee_id=outsider)).status_code == 422
 
     def handoff(current):
         for uid in actors:

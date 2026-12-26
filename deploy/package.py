@@ -7,7 +7,7 @@ target = root / "dist" / "duban-postgresql.tar.gz"
 target.parent.mkdir(exist_ok=True)
 files = [root / "deploy" / n for n in ("install.sh", "runtime.txt", "README.md")]
 files.extend((root / "deploy").glob("duban*.service"))
-files.append(root / "deploy/duban-reminders.timer")
+files.extend((root / "deploy").glob("duban*.timer"))
 files.extend((root / "app").glob("*.py"))
 files.append(root / "app/postgres.sql")
 for folder in ("static", "templates"):

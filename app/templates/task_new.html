@@ -10,7 +10,7 @@
 <section class="panel" id="uploadPanel">
   <div class="panel-head">
     <h2 class="panel-title">上传会议纪要</h2>
-    <span class="panel-hint">一次上传，自动提取全部待办事项，核对后统一派发</span>
+    <span class="panel-hint">提取待办后，逐项核对再派发</span>
   </div>
   <div class="panel-body">
     <div class="upload-box">
@@ -21,14 +21,14 @@
       </div>
       <button type="button" class="btn btn-primary upload-submit" id="extractBtn">上传并提取</button>
     </div>
-    <p class="upload-hint">支持 PDF、Word(docx)、文本(txt / md)，单个文件不超过 {{ max_mb }} MB。上传后自动提取待办事项候选，核对后一次派发全部事项；纪要文件会保留为各事项来源。</p>
+    <p class="upload-hint">支持 PDF、DOCX、TXT 和 MD，单个文件不超过 {{ max_mb }} MB。原文件将作为事项依据保留。</p>
     <div class="inline-info" id="extractStatus" hidden></div>
     <div class="inline-error" id="extractError" hidden role="alert"></div>
     <div class="upload-alt">
-      <span>没有现成文件？</span>
+      <button type="button" class="btn btn-outline" id="skipUploadBtn">跳过上传，手工录入</button>
+      {% if samples %}<details class="samples"><summary>使用示例纪要</summary>
       {% for s in samples %}<button type="button" class="link-btn sample-btn" data-sample-index="{{ loop.index0 }}">{{ s.name }}</button>{% endfor %}
-      <span class="upload-alt-sep" aria-hidden="true">|</span>
-      <button type="button" class="link-btn" id="skipUploadBtn">跳过上传，手工录入</button>
+      </details>{% endif %}
     </div>
   </div>
 </section>
@@ -406,7 +406,7 @@
     DB.setBusy(dispatchBtn, true, '正在派发…');
     try {
       var res = await DB.api('POST', '/api/v1/tasks/batch', { items: payloadItems() });
-      DB.go('{{ after_dispatch_url }}', '已批量建单派发 ' + res.count + ' 条，已通知主办部门负责人指定经办人');
+      DB.go('{{ after_dispatch_url }}', '已批量建单派发 ' + res.count + ' 条，待主办部门负责人指定经办人');
     } catch (e) {
       busy = false;
       DB.setBusy(dispatchBtn, false);

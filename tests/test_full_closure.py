@@ -813,7 +813,7 @@ def test_reassign_reviewer_validation_and_candidates(conn):
     assert ra["recipient_id"] == "chenjie" and path_of(ra["link"]) == f"/tasks/{tid}"
     detail = detail_of(conn, tid, "zhangwei")
     cands = [m["userid"] for m in detail["reviewer_candidates"]]
-    assert "chenjie" not in cands and "liqiang" in cands and "wangfang" in cands
+    assert "chenjie" not in cands and "liqiang" in cands and "wangfang" not in cands  # 经办人不得自审
     assert "zhangqiang" not in cands  # 已停用
 
     # 投资发展部：指定审核人 + 部门成员均在候选内
@@ -1194,6 +1194,6 @@ def test_changed_assignment_and_due_cancel_stale_messages(conn):
     jobs.generate_reminders(conn, now=dt(2026, 11, 19, 10, 0))
     assert notes(conn, tid, "remind_upcoming")
     step(conn, tid, "zhangwei", "amend", dt(2026, 11, 19, 11, 0),
-         payload={"due_on": "2026-12-10", "assignee_id": "chenjie"})
+         note="变更经办人，调整验收时间", payload={"due_on": "2026-12-10", "assignee_id": "chenjie"})
     assert notes(conn, tid, "assigned")[0]["status"] == "cancelled"
     assert all(n["status"] == "cancelled" for n in notes(conn, tid, "remind_upcoming"))

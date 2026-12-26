@@ -74,6 +74,12 @@
         <span class="panel-hint">{{ t.stage_label }}</span>
       </div>
       <div class="panel-body">
+        {% if t.signers %}
+        <div class="sign-status">
+          <strong>{{ '等待签批' if t.sign_pending else '本轮签批已齐' }}</strong>
+          {% for signer in t.signers %}<p>{{ signer.dept_name }} · {{ signer.name }}　{{ '已同意' if signer.approved else '待签批' }}</p>{% endfor %}
+        </div>
+        {% endif %}
         {% if t.latest_reject %}
         <div class="inline-warn">
           <strong>已退回：</strong>{{ t.latest_reject.note }}
@@ -89,7 +95,7 @@
 
         {% if 'assign' in acts %}
         <div class="action-block">
-          <p class="action-lead">请为主办部门「{{ t.owner_dept_name }}」指定经办人，指定后事项进入推进中。</p>
+          <p class="action-lead"><strong>{{ t.title }}</strong><br>{{ t.owner_dept_name }} · {{ t.due_on }} 截止</p>
           <label class="field">
             <span>经办人</span>
             <select class="select" id="assignSelect">
@@ -116,7 +122,7 @@
         </div>
         {% endif %}
 
-        {% for a in ['confirm_progress', 'approve_dept', 'approve_final'] %}
+        {% for a in ['confirm_progress', 'approve_dept', 'approve_final','sign'] %}
         {% if a in acts %}
         <div class="action-block">
           <p class="action-lead">当前环节待你审核，请核对说明与证明附件后处理。</p>
@@ -126,7 +132,7 @@
         {% endfor %}
 
         {% if 'reject' in acts %}
-        <details class="reject-box" id="rejectBox">
+        <details class="reject-box" id="detailRejectBox">
           <summary>退回给经办人补充</summary>
           <label class="field">
             <span>退回原因（必填）</span>
@@ -138,7 +144,7 @@
 
         {% if 'transfer' in acts %}
         <div class="action-block">
-          <div class="inline-warn">原经办人{{ t.assignee_name or '（已停用）' }}已停用，请转交给主办部门其他在职成员。</div>
+          <div class="inline-warn">原经办人{{ t.assignee_name }}已停用或调离主办部门，请转交给主办部门其他在职成员。</div>
           <label class="field">
             <span>接收经办人</span>
             <select class="select" id="transferSelect">
@@ -152,7 +158,8 @@
 
         {% if 'amend' in acts %}
         <details class="reject-box" id="amendBox">
-          <summary>更正事项信息</summary>
+          <summary>更正事项信息 · 调整截止日期</summary>
+          <p class="form-hint">改期后按新日期提醒和统计，原日期与改期原因保留在办理记录中。</p>
           <label class="field"><span>标题</span><input class="input" id="amendTitle" maxlength="120" value="{{ t.title }}"></label>
           <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
           <label class="field">
@@ -171,7 +178,7 @@
             </select>
           </label>
           {% endif %}
-          <label class="field"><span>更正说明（选填）</span><input class="input" id="amendNote" maxlength="1000"></label>
+          <label class="field"><span>更正说明（改期时必填）</span><input class="input" id="amendNote" maxlength="1000"></label>
           <button type="button" class="btn btn-outline btn-block" id="amendBtn">保存更正</button>
         </details>
         {% endif %}
@@ -253,7 +260,16 @@
   }
 
   var assignBtn = document.getElementById('assignBtn');
-  if (assignBtn) assignBtn.addEventListener('click', function () {
+  if (assignBtn) assignBtn.addEventListener('click', async function () {
+    const select = document.getElementById('assignSelect');
+    if (!select.value) {
+      DB.showError(document.getElementById('actionError'), '请先选择经办人');
+      select.focus();
+      return;
+    }
+    if (!await DB.confirmDecision('确认指定经办人？', '确认指派',
+        document.querySelector('#action .action-lead strong').textContent,
+        '经办人 · ' + select.selectedOptions[0].textContent)) return;
     run(assignBtn, { action: 'assign', assignee_id: document.getElementById('assignSelect').value }, '已指定经办人');
   });
   var rejectBtn = document.getElementById('rejectBtn');
@@ -282,7 +298,7 @@
   if (amendOwner) amendOwner.addEventListener('change', syncAmendAssignees);
   syncAmendAssignees();
   var amendBtn = document.getElementById('amendBtn');
-  if (amendBtn) amendBtn.addEventListener('click', function () {
+  if (amendBtn) amendBtn.addEventListener('click', async function () {
     var payload = {
       action: 'amend',
       title: document.getElementById('amendTitle').value,
@@ -291,6 +307,18 @@
       note: document.getElementById('amendNote').value
     };
     if (amendAssignee && amendAssignee.value) payload.assignee_id = amendAssignee.value;
+    const oldDue = {{ task.due_on|tojson }};
+    if (payload.due_on !== oldDue) {
+      if (!payload.due_on || !payload.note.trim()) {
+        DB.showError(errEl, '请选择新截止日期并填写改期原因');
+        document.getElementById(!payload.due_on ? 'amendDue' : 'amendNote').focus();
+        return;
+      }
+      if (!await DB.confirmDecision('确认调整截止日期？','确认改期',payload.title,
+          oldDue + ' → ' + payload.due_on + ' · ' + payload.note)) return;
+      run(amendBtn,payload,'截止日期已调整，提醒将按新日期执行');
+      return;
+    }
     run(amendBtn, payload, '已更正事项信息', true);
   });
   var cancelBtn = document.getElementById('cancelBtn');

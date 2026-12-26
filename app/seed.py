@@ -338,7 +338,7 @@ def seed_demo(conn) -> None:
                  _reject(-2, "11:20", "方案缺少吊装机械站位及地基承载力验算，请补充后重新提交。"),
              ]),
         dict(title="推进晴川一期光伏项目并网手续办理", description="完成并网申请材料提交并跟进电网公司答复，尽快取得并网批复。",
-             type_id=4, source="重点项目挂牌督办通知", owner=11, helpers=[10], occurred=-12, due=-2, created=-12,
+             type_id=4, source="重点项目挂牌督办通知", owner=11, helpers=[14], occurred=-12, due=-2, created=-12,
              script=[
                  _assign(-12, "09:30", "wangfang"),
                  _report(-8, "14:00", "已向电网公司提交并网申请材料，等待答复。"),
@@ -351,7 +351,7 @@ def seed_demo(conn) -> None:
              type_id=2, source="月度经营分析会第9期", owner=11, helpers=[], occurred=-15, due=2, created=-5,
              script=[_assign(-5, "09:30", "zhangqiang")]),
         dict(title="完成 12 月绿电交易电量预测及申报", description="完成 12 月绿电交易电量预测，并按交易中心要求完成申报。",
-             type_id=2, source="月度经营分析会第9期", owner=12, helpers=[10], occurred=-15, due=6, created=-2,
+             type_id=2, source="月度经营分析会第9期", owner=12, helpers=[14], occurred=-15, due=6, created=-2,
              script=[]),
         dict(title="完成分布式光伏项目电费结算对账", description="完成分布式光伏项目 11 月电费结算数据核对，差异事项与财务确认。",
              type_id=1, source="周度工作例会第24期", owner=12, helpers=[13], occurred=-4, due=2, created=-4,

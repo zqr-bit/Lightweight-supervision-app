@@ -3,7 +3,7 @@
 {% block content %}
 <ol class="steps steps-compact" aria-label="办理进度">
   {% for s in steps %}
-  <li class="step is-{{ s.state }}"><span class="step-no">{{ loop.index }}</span>{{ s.label }}</li>
+  <li class="step is-{{ s.state }}"><span class="step-no">{{ loop.index }}</span><span class="step-long">{{ s.label }}</span><span class="step-short">{{ {'经办人提交闭环':'提交申请','负责人审核':'部门审核','战略经营部复核':'战略复核','正式销号':'正式销号','经办人填报进度':'填报进度','负责人确认进度':'确认进度','继续推进 / 申请闭环':'继续办理'}.get(s.label,s.label) }}</span></li>
   {% endfor %}
 </ol>
 
@@ -14,7 +14,8 @@
         <h2 class="panel-title">{{ task.title }}</h2>
         <span class="due-state {{ task.deadline_class }}">{{ task.deadline_text }}</span>
       </div>
-      <div class="panel-body">
+      <div class="review-facts">{{ task.owner_dept_name }} · {{ task.assignee_name or '待指定' }} · {{ task.due_on }} 截止</div>
+      <details class="review-facts-more"><summary>事项详情与要求</summary><div class="panel-body">
         <dl class="meta-list meta-list-inline">
           <div><dt>编号</dt><dd>{{ task.code }}</dd></div>
           <div><dt>主办部门</dt><dd>{{ task.owner_dept_name }}</dd></div>
@@ -29,7 +30,7 @@
           <p class="desc-text">{{ task.description }}</p>
         </div>
         {% endif %}
-      </div>
+      </div></details>
     </section>
 
     <section class="panel">
@@ -41,7 +42,7 @@
         {% if submit_event %}
         <div class="submit-block">
           <p class="submit-note">{{ submit_event.note }}</p>
-          <div class="submit-meta">{{ submit_event.actor_name }} 提交于 {{ submit_event.date_text }}</div>
+
         </div>
         {% else %}
         <p class="side-empty">未找到本次提交记录。</p>
@@ -73,15 +74,35 @@
         <span class="panel-hint">{{ stage|replace('progress_review', '待确认进度')|replace('dept_review', '待部门审核')|replace('final_review', '待战略经营部复核') }}</span>
       </div>
       <div class="panel-body">
-        <p class="action-lead">{{ cfg.lead }}{% if stage == 'dept_review' %}通过后交战略经营部复核。{% elif stage == 'final_review' %}复核通过后正式销号并停止提醒。{% else %}进度不属实或需补充的，请退回。{% endif %}</p>
+        {% if task.signers %}
+        <div class="sign-status">
+          {% for signer in task.signers %}<p>{{ signer.dept_name }} · {{ signer.name }}　{{ '已同意' if signer.approved else '待签批' }}</p>{% endfor %}
+          {% if cfg.action == 'sign' %}{% for e in events_desc if e.action in ('add_sign','countersign') %}{% if loop.first %}<strong>{{ e.actor_name }} 发起 {{ e.note }}</strong>{% endif %}{% endfor %}{% endif %}
+        </div>
+        {% endif %}
+        <p class="action-lead">{{ cfg.lead }}{% if cfg.action == "sign" %}退回后由经办人重新提交。{% elif stage == 'dept_review' %}通过后交战略经营部复核。{% elif stage == 'final_review' %}复核通过后正式销号并停止提醒。{% else %}进度不属实或需补充的，请退回。{% endif %}</p>
         <div class="inline-error" id="reviewError" hidden role="alert"></div>
 
+        {% if task.sign_options %}
+        <details id="signBox" class="sign-box">
+          <summary>加签 / 会签</summary>
+          <p class="form-hint">选一位负责人加签，选多位并行会签。全部同意后仍由原环节审核。协办只知会。</p>
+          <div class="sign-options">
+          {% for m in task.sign_options %}
+            <label><input type="checkbox" name="signer" value="{{ m.userid }}"> {{ m.name }} · {{ m.dept_name }}</label>
+          {% endfor %}
+          </div>
+          <label class="field"><span>签批要求（必填）</span><textarea class="textarea" rows="2" maxlength="1000" id="signNote"></textarea></label>
+          <button class="btn btn-primary btn-block" id="startSign" type="button">发起签批</button>
+        </details>
+        {% endif %}
         <label class="field">
           <span>审核意见（选填）</span>
-          <textarea class="textarea" id="reviewNote" rows="3" maxlength="1000" placeholder="选填，将随通知发给经办人"></textarea>
+          <textarea class="textarea" id="reviewNote" rows="3" maxlength="1000" placeholder="审核意见将记入办理记录"></textarea>
         </label>
 
-        <div class="action-buttons">
+        <div class="action-buttons review-decide">
+          <button type="button" class="btn btn-danger-outline" id="openReturn" aria-controls="rejectBox" aria-expanded="false">退回补充</button>
           <button type="button" class="btn btn-primary btn-lg btn-block" id="approveBtn">{{ cfg.confirm_label }}</button>
         </div>
 
@@ -158,14 +179,61 @@
   var reviewNote = document.getElementById('reviewNote');
   var rejectNote = document.getElementById('rejectNote');
 
-  async function submit(btn, payload, okMsg, question) {
+  var signBox = document.getElementById('signBox');
+  var startSign = document.getElementById('startSign');
+  if (signBox) {
+    const selected = () => Array.from(signBox.querySelectorAll('input:checked'));
+    signBox.addEventListener('toggle', () => {
+      document.querySelector('.review-decide').hidden = signBox.open;
+      if (signBox.open) box.open = false;
+    });
+    signBox.addEventListener('change', () => {
+      const n = selected().length;
+      startSign.textContent = n > 1 ? '发起会签 · ' + n + ' 人' : n === 1 ? '发起加签' : '发起签批';
+    });
+    startSign.onclick = function () {
+      const people = selected();
+      const note = document.getElementById('signNote').value.trim();
+      if (!people.length || !note) {
+        DB.showError(errEl, '请选择负责人并填写签批要求');
+        return;
+      }
+      const label = people.length > 1 ? '会签' : '加签';
+      submit(startSign, {action:people.length > 1 ? 'countersign' : 'add_sign',
+        signer_ids:people.map(el=>el.value),note}, '已发起' + label,
+        '确认发起' + label + '？', people.map(el=>el.parentElement.textContent.trim()).join('、'));
+    };
+  }
+  var box = document.getElementById('rejectBox');
+  var toggle = document.getElementById('openReturn');
+  toggle.onclick = function () { box.open = !box.open; };
+  box.addEventListener('toggle', function () {
+    toggle.setAttribute('aria-expanded', String(box.open));
+    toggle.textContent = box.open ? '取消退回' : '退回补充';
+    approveBtn.hidden = box.open;
+    toggle.closest('.review-decide').classList.toggle('returning',box.open);
+    if (box.open) {
+      rejectNote.focus();
+      box.scrollIntoView({block:'center'});
+    }
+  });
+  let submitting = false;
+  async function submit(btn, payload, okMsg, question, people) {
+    if (submitting) return;
     DB.clearError(errEl);
-    if (question && !window.confirm(question)) return;
+    if (question && !(await DB.confirmDecision(question, payload.action === 'reject' ? '确认退回' : people ? '确认发起' : confirmLabel,
+        document.querySelector('.review-main .panel-title').textContent, people ? people + ' · ' + payload.note : payload.note))) return;
+    submitting = true;
+    if (startSign) startSign.disabled = true;
+    toggle.disabled = true;
     DB.setBusy(btn, true);
     try {
       await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', Object.assign({ version: version }, payload));
-      DB.go('/tasks/' + taskId, okMsg);
+      DB.go(action === 'sign' ? '/' : '/tasks/' + taskId, okMsg);
     } catch (e) {
+      submitting = false;
+      if (startSign) startSign.disabled = false;
+      toggle.disabled = false;
       DB.setBusy(btn, false);
       var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
       DB.showError(errEl, (e.message || '操作失败') + extra);

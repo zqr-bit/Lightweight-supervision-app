@@ -2,36 +2,37 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="format-detection" content="telephone=no">
   <title>{% block title %}经营督办{% endblock %} · 金开新能</title>
   <link rel="icon" href="/static/img/logo.png">
   <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/workspace.css?v=2">
   {% block head %}{% endblock %}
 </head>
-<body class="{% block body_class %}{% endblock %}">
+<body data-nav="{{ active_nav }}" data-page="{{ request.url.path.split('/')[-1] }}" class="{% block body_class %}{% endblock %}">
+{% macro glyph(path) -%}<svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="{{ path }}"/></svg>{%- endmacro %}
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/" aria-label="经营督办首页">
       <img class="brand-logo" src="/static/img/logo.png" alt="金开新能">
       <span class="brand-sep" aria-hidden="true"></span>
-      <span class="brand-name">经营督办</span>
+      <span class="brand-name">经营督办</span><span class="home-back">‹ 返回待办</span>
     </a>
     {% if user %}
     <nav class="nav" aria-label="主导航">
-      <a class="nav-link{{ ' active' if active_nav == 'home' }}" href="/">我的待办</a>
-      {% if show_ledger %}<a class="nav-link{{ ' active' if active_nav == 'ledger' }}" href="/ledger">督办台账</a>{% endif %}
-      {% if show_stats %}<a class="nav-link{{ ' active' if active_nav == 'stats' }}" href="/stats">统计分析</a>{% endif %}
-      {% if user.can_create %}<a class="nav-link{{ ' active' if active_nav == 'new' }}" href="/tasks/new">新建督办</a>{% endif %}
-      {% if user.is_admin %}<a class="nav-link{{ ' active' if active_nav == 'config' }}" href="/admin/config">配置</a>{% endif %}
+      <a class="nav-link{{ ' active' if active_nav == 'home' }}" href="/">{{ glyph('M8 4H6a2 2 0 0 0-2 2v14h16V6a2 2 0 0 0-2-2h-2 M8 3h8v4H8z M8 13l3 3 5-6') }}我的待办</a>
+      {% if show_ledger %}<a class="nav-link{{ ' active' if active_nav == 'ledger' }}" href="/ledger">{{ glyph('M3 6h7l2 2h9v12H3z M3 6V4h8l2 2h6 M7 12h10 M7 16h6') }}督办台账</a>{% endif %}
+      {% if show_stats %}<a class="nav-link{{ ' active' if active_nav == 'stats' }}" href="/stats">{{ glyph('M4 20V10h4v10z M10 20V4h4v16z M16 20v-7h4v7z') }}统计分析</a>{% endif %}
+      {% if user.can_create %}<a class="nav-link{{ ' active' if active_nav == 'new' }}" href="/tasks/new">{{ glyph('M12 3a9 9 0 1 0 .01 0 M12 8v8 M8 12h8') }}新建督办</a>{% endif %}
+      {% if user.is_admin %}<a class="nav-link{{ ' active' if active_nav == 'config' }}" href="/admin/config">{{ glyph('M3 7h4m4 0h10M3 17h10m4 0h4 M7 5h4v4H7z M13 15h4v4h-4z') }}配置</a>{% endif %}
     </nav>
-    <div class="user-chip">
-      <span class="user-dept">{{ user.dept_name }} / {{ user.position }}</span>
-      {% if dev_mode %}<a class="switch-link" href="/login?next={{ current_path|urlencode }}" title="本地开发环境可切换模拟身份">切换身份</a>{% endif %}
-      <a class="switch-link" href="/logout">退出</a>
-    </div>
-    {% else %}
-    <div class="user-chip"><span class="user-dept">金开新能 · 经营督办</span></div>
+    <details class="identity">
+      <summary><span>{{ user.name[:1] }}</span>{{ user.name }} <small>⌄</small></summary>
+      <div><strong>{{ user.dept_name }} · {{ user.position }}</strong>
+      {% if dev_mode %}<a href="/login?next={{ current_path|urlencode }}">切换身份</a>{% endif %}
+      <a href="/logout">退出登录</a></div>
+    </details>
     {% endif %}
   </div>
 </header>
@@ -40,8 +41,11 @@
 <section class="banner{% if is_home %} banner-home{% endif %}" aria-label="页面标题">
   <div class="banner-inner">
     <div class="banner-text">
+      {% if is_home %}<div class="work-date">{{ today_text }}</div>{% endif %}
       <h1>{{ banner_title }}</h1>
-      {% if banner_summary %}<p>{{ banner_summary }}</p>{% endif %}
+      {% if is_home %}
+      <div class="work-overview"><a href="/?tab=todo">待处理 <b>{{ counts.todo }}</b></a><a href="/?tab=todo&due=overdue">已逾期 <b>{{ overdue_total }}</b></a><a href="/?tab=related">跟进中 <b>{{ counts.related }}</b></a></div>
+      {% elif banner_summary %}<p>{{ banner_summary }}</p>{% endif %}
     </div>
   </div>
 </section>
@@ -60,6 +64,7 @@
 </main>
 
 <script src="/static/js/app.js"></script>
+<script src="/static/js/workspace.js?v=2"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

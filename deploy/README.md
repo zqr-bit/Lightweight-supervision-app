@@ -45,3 +45,7 @@ sudo systemctl disable --now duban.service
 sudo -u duban_pg pg_dump -h /run/duban-pg -p 55432 -Fc duban_db > duban.dump
 sudo systemctl disable --now duban-pg.service
 ```
+
+## 每日通讯录同步
+
+完成企微授权、首次手工同步、核对成员可见范围及管理员后，在服务器启用 sudo systemctl enable --now duban-org.timer。每天北京时间 02:00 拉取可见通讯录，停机错过时补跑。首次安装仅安装定时器，避免在未配置或未核对授权范围时启动。已有部署需一并更新程序、数据库结构和两个 duban-org 单元，完成 daemon-reload。用 journalctl -u duban-org.service 检查同步结果。active_admins 为 0 时，需由运维使用 grant-admin 恢复管理员。非空但缩小的可见范围会使范围外成员停用。紧急调岗或离职需立即执行 sudo systemctl start duban-org.service。

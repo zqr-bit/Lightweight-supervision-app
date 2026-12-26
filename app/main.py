@@ -467,6 +467,7 @@ def page_home(request: Request, conn=Depends(get_conn),
     ctx = base_ctx(request, user, active="home", banner_title="我的待办", banner_summary=data["summary"])
     ctx.update({
         "tab": tab, "items": items, "counts": data["counts"], "data": data,
+        "overdue_total": data["overdue_total"],
         "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
         "f_type": tid, "f_dept": did, "f_due": due_filter,
         "today_text": cn_date(today), "today_iso": today.isoformat(),
@@ -592,7 +593,7 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
     task = workflow.get_task_detail(conn, user, task_id)
     if task["stage"] != "working":
         return RedirectResponse(f"/tasks/{task_id}?notice=" + quote("当前阶段无需填报，请查看事项详情。"), status_code=302)
-    if task["assignee_id"] != user["userid"]:
+    if "report" not in task["allowed_actions"]:
         raise AppError(403, "FORBIDDEN", "仅该事项的经办人可填报进度或申请闭环")
     last_note = ""
     for e in reversed(task["events"]):
@@ -635,6 +636,9 @@ def page_task_review(request: Request, conn=Depends(get_conn), task_id: int = 0)
         return RedirectResponse(f"/tasks/{task_id}?notice=" + quote("当前阶段无需审核，请查看事项详情。"), status_code=302)
     cfg = _REVIEW_PAGE[stage]
     allowed = workflow.allowed_actions(conn, user, row)
+    if "sign" in allowed:
+        cfg = dict(title="参与签批", action="sign", confirm_label="签批同意",
+                   confirm_done="已签批，结果已记录", lead="请核对材料，全部签批完成后交回原审核环节。")
     if cfg["action"] not in allowed:
         if stage == "final_review":
             msg = "当前环节仅战略经营部可复核销号"
@@ -736,22 +740,25 @@ def _config_notifications(conn, limit: int = 60) -> list[dict]:
 def _config_transfers(conn, user: dict) -> list[dict]:
     rows = conn.execute(
         workflow._TASK_SELECT +
-        " WHERE t.stage NOT IN ('closed', 'cancelled') AND ((t.assignee_id IS NOT NULL AND au.active = 0) OR ru.active = 0) ORDER BY t.due_on, t.id"
+        " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.due_on, t.id"
     ).fetchall()
-    tasks = [dict(r) for r in rows]
+    tasks = [dict(r) for r in rows if not r["reviewer_active"] or (r["assignee_id"] and not r["assignee_active"])]
     ids = [t["id"] for t in tasks]
     helpers = workflow._helpers_map(conn, ids)
     last_events = workflow._last_events_map(conn, ids)
     mode_events = workflow._last_meaningful_events_map(conn, ids)
     out = []
     today = today_bj()
+    disabled = {u["userid"] for u in conn.execute("SELECT userid FROM users WHERE active=0").fetchall()}
     for t in tasks:
         pending_reject = workflow.pending_reject_event(mode_events.get(t["id"]), t["stage"])
         d = workflow.decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today, pending_reject)
+        d["assignee_disabled"] = t["assignee_id"] in disabled
+        d["reviewer_disabled"] = t["reviewer_id"] in disabled
         d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
         d["reviewer_inactive"] = not bool(t["reviewer_active"])
-        d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] != t["assignee_id"]] if d["assignee_inactive"] else []
-        d["candidate_reviewers"] = [m for m in workflow.reviewer_candidates(conn, t["owner_dept_id"]) if m["userid"] != t["reviewer_id"]] if d["reviewer_inactive"] else []
+        d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["assignee_inactive"] else []
+        d["candidate_reviewers"] = [m for m in workflow.reviewer_candidates(conn, t["owner_dept_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["reviewer_inactive"] else []
         out.append(d)
     return out
 

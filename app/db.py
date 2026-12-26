@@ -24,7 +24,7 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
 
 _TABLES_IN_DROP_ORDER = [
-    "notifications", "event_files", "events", "task_helpers", "tasks",
+    "reviewer_holds", "task_signers", "notifications", "event_files", "events", "task_helpers", "tasks",
     "files", "task_types", "app_settings", "roles", "memberships", "users", "departments",
 ]
 
