@@ -31,8 +31,9 @@ curl -fsS http://127.0.0.1:18081/healthz
 sudo systemctl restart duban.service
 sudo systemd-run --wait --pipe --collect -p User=duban_user -p WorkingDirectory=/opt/duban -p EnvironmentFile=/etc/duban/env /opt/duban/venv/bin/python -m app.jobs sync-org
 sudo systemd-run --wait --pipe --collect -p User=duban_user -p WorkingDirectory=/opt/duban -p EnvironmentFile=/etc/duban/env /opt/duban/venv/bin/python -m app.db grant-admin USERID
-sudo systemctl enable --now duban-reminders.timer
 ```
+
+管理员授权后，重新执行上方同步命令并核对 active_admins 至少为 1。核实试用人员与各部门负责人、经办候选、协办知会人、战略经营部和高管只读范围。首次同步成功不代表角色和消息接收人正确。检查历史待发及失败重试消息后，才启用本页末尾的两个定时器。
 
 ## 停用及备份
 
@@ -48,4 +49,15 @@ sudo systemctl disable --now duban-pg.service
 
 ## 每日通讯录同步
 
-完成企微授权、首次手工同步、核对成员可见范围及管理员后，在服务器启用 sudo systemctl enable --now duban-org.timer。每天北京时间 02:00 拉取可见通讯录，停机错过时补跑。首次安装仅安装定时器，避免在未配置或未核对授权范围时启动。已有部署需一并更新程序、数据库结构和两个 duban-org 单元，完成 daemon-reload。用 journalctl -u duban-org.service 检查同步结果。active_admins 为 0 时，需由运维使用 grant-admin 恢复管理员。非空但缩小的可见范围会使范围外成员停用。紧急调岗或离职需立即执行 sudo systemctl start duban-org.service。
+完成上述授权与核对后，再启用每日同步和消息任务。
+
+```bash
+sudo systemctl enable --now duban-org.timer
+sudo systemctl enable --now duban-reminders.timer
+```
+
+每天北京时间 02:00 拉取可见通讯录，停机错过时补跑。首次安装仅安装定时器，避免在未配置或未核对授权范围时启动。已有部署需一并更新程序、数据库结构和两个 duban-org 单元，完成 daemon-reload。用 journalctl -u duban-org.service 检查同步结果。紧急调岗或离职时由运维立即执行 sudo systemctl start duban-org.service 并核对交接。
+
+- 非空通讯录漏掉全部现有管理员时，系统保留上次结果，暂停定时消息任务。核实可见范围。若管理员确已离职，立即在企微撤销其访问并由运维为已同步的在职成员授权。重新同步成功后解除暂停，先检查旧队列再恢复定时发送。
+- 企微明确停用某成员，仍按原规则撤权。部分可见范围缩小时，未列入的成员也可能被停用。若管理员人数降至 0，生产消息任务停止发送。使用 grant-admin 授权并核对权限，避免误将离职人员重新授权。
+- 以上保护不会自动确认负责人或检查试用名单完整性。同步失败时保留的是上次成功的权限快照，不能据此认定已完成今天的离职交接。

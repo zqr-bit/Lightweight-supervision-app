@@ -205,42 +205,55 @@ def sync_org(conn, now=None) -> dict:
         raise WecomError("通讯录返回空数据，已保留上次同步结果")
     if any(not u.get("userid") or u["userid"] == org_changes.SYSTEM for u in org["users"]):
         raise WecomError("成员标识无效，已保留上次同步结果")
-    dept_ids: list[int] = []
     with db.tx(conn):
-        previous = org_changes.snapshot(conn)
-        for d in org["departments"]:
-            dept_ids.append(d["dept_id"])
-            conn.execute(
-                """INSERT INTO departments (dept_id, parent_id, name, sort, active) VALUES (?, ?, ?, ?, 1)
-                   ON CONFLICT(dept_id) DO UPDATE SET
-                     parent_id = excluded.parent_id, name = excluded.name,
-                     sort = excluded.sort, active = 1""",
-                (d["dept_id"], d["parent_id"], d["name"], d["sort"]),
-            )
-        if dept_ids:
-            ph = ",".join("?" * len(dept_ids))
-            conn.execute(f"UPDATE departments SET active = 0 WHERE dept_id NOT IN ({ph})", dept_ids)
-        seen: set[str] = set()
-        for u in org["users"]:
-            seen.add(u["userid"])
-            conn.execute(
-                """INSERT INTO users (userid, name, position, active) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(userid) DO UPDATE SET
-                     name = excluded.name, position = excluded.position, active = excluded.active""",
-                (u["userid"], u["name"], u["position"], u["active"]),
-            )
-            conn.execute("DELETE FROM memberships WHERE userid = ?", (u["userid"],))
-            for dep in u["departments"]:
-                if dep["dept_id"] in dept_ids:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO memberships (userid, dept_id, is_leader) VALUES (?, ?, ?)",
-                        (u["userid"], dep["dept_id"], dep["is_leader"]),
-                    )
-        existing = [r["userid"] for r in conn.execute("SELECT userid FROM users").fetchall()]
-        for uid in existing:
-            if uid not in seen:
-                conn.execute("UPDATE users SET active = 0 WHERE userid = ?", (uid,))
-        changes = org_changes.reconcile(conn, previous, now)
+        # An incomplete response may reflect a visibility change. Explicit deactivation
+        # still revokes access. An empty installation can bootstrap its first admin.
+        admins = set(workflow.list_active_admins(conn))
+        if not admins or not admins.isdisjoint(u["userid"] for u in org["users"]):
+            result = _apply_org(conn,org,now)
+            conn.execute("DELETE FROM app_settings WHERE key='org_visibility_hold'")
+            return result
+        conn.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES ('org_visibility_hold','1')")
+    raise WecomError("通讯录未包含任何现有管理员，已保留上次结果并暂停发信。请核对企微可见范围或完成离职交接后重新同步")
+
+
+def _apply_org(conn,org,now):
+    from . import org_changes
+    dept_ids: list[int] = []
+    previous = org_changes.snapshot(conn)
+    for d in org["departments"]:
+        dept_ids.append(d["dept_id"])
+        conn.execute(
+            """INSERT INTO departments (dept_id, parent_id, name, sort, active) VALUES (?, ?, ?, ?, 1)
+               ON CONFLICT(dept_id) DO UPDATE SET
+                 parent_id = excluded.parent_id, name = excluded.name,
+                 sort = excluded.sort, active = 1""",
+            (d["dept_id"], d["parent_id"], d["name"], d["sort"]),
+        )
+    if dept_ids:
+        ph = ",".join("?" * len(dept_ids))
+        conn.execute(f"UPDATE departments SET active = 0 WHERE dept_id NOT IN ({ph})", dept_ids)
+    seen: set[str] = set()
+    for u in org["users"]:
+        seen.add(u["userid"])
+        conn.execute(
+            """INSERT INTO users (userid, name, position, active) VALUES (?, ?, ?, ?)
+               ON CONFLICT(userid) DO UPDATE SET
+                 name = excluded.name, position = excluded.position, active = excluded.active""",
+            (u["userid"], u["name"], u["position"], u["active"]),
+        )
+        conn.execute("DELETE FROM memberships WHERE userid = ?", (u["userid"],))
+        for dep in u["departments"]:
+            if dep["dept_id"] in dept_ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO memberships (userid, dept_id, is_leader) VALUES (?, ?, ?)",
+                    (u["userid"], dep["dept_id"], dep["is_leader"]),
+                )
+    existing = [r["userid"] for r in conn.execute("SELECT userid FROM users").fetchall()]
+    for uid in existing:
+        if uid not in seen:
+            conn.execute("UPDATE users SET active = 0 WHERE userid = ?", (uid,))
+    changes = org_changes.reconcile(conn, previous, now)
     return {"departments": len(org["departments"]), "users": len(org["users"]), **changes}
 
 

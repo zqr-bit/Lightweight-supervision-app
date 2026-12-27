@@ -1435,7 +1435,12 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
     unresolved = list(dict.fromkeys(unresolved + analysis["unmatched_helpers"]))
     matched = analysis["matched_helpers"]
     compare = analysis["helper_explicit"] or data.get("had_helper_text") is True
-    mismatch = compare and set(matched) != set(helper_ids)
+    # An unmatched name can be mapped manually alongside the known departments.
+    # The existing explicit unknown-name check below covers such additional choices.
+    if analysis["unmatched_helpers"]:
+        mismatch = not set(matched).issubset(helper_ids)
+    else:
+        mismatch = compare and set(matched) != set(helper_ids)
     resolution = data.get("helper_resolution") or {}
     # An explicit override applies only to the exact text and both department lists reviewed.
     valid = (isinstance(resolution,dict) and resolution.get("choice") in ("keep","description")

@@ -51,11 +51,14 @@ _DATE_CN_DUE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日
 _DATE_ISO_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 _MD_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _MONTH_END_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*底")
-_ASSIGN_RE = re.compile(r"(牵头|主办|主责|负责)")
+_ASSIGN_RE = re.compile(r"(牵头|主办|主责|负责(?!\s*(?:协办|配合|协同|协助)))")
 _OWNER_HOST_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})主办")
-_OWNER_DUTY_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})(?:负责|主责)")
+_OWNER_DUTY_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})(?:负责(?!协办|配合|协同|协助)|主责)")
 _OWNER_LEAD_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})牵头")
-_HELPER_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})(?:协办|配合|协同|协助)")
+_HELPER_RE = re.compile(r"协办|配合|协同|协助")
+_HELPER_FIELD = re.compile(r"^(?:(?:部门|单位|方)(?:为|是)?[：:]?|[：:]|为)")
+_NO_HELPER = re.compile(r"(?:无须|无需|不需要|不需|不设|无|不安排|不涉及)(?:其他部门|部门|单位)?$")
+_UNIT_JOIN = re.compile(r"、|以及|和|及|与|/|／|并由")
 _SKIP_LINE_RE = re.compile(r"^(?:（本页无正文）|\(本页无正文\)|会议出席人员：?|记录：.*)$")
 _NAME_LIST_RE = re.compile(r"^[\u4e00-\u9fff]{1,4}(?:、[\u4e00-\u9fff]{1,4}){2,}[\u4e00-\u9fff、]*$")
 _STOP_SECTION_RE = re.compile(r"^(?:会议出席人员|出席人员|记录)[:：]?")
@@ -244,10 +247,49 @@ def _clean_unit_name(name: str) -> str:
     return name.strip()
 
 
-def parse_responsible_units(text: str) -> tuple[str | None, list[str]]:
-    """从“X 主办 / X 负责 / X 牵头、Y 协办”句式取出责任单位名称。"""
+def _helper_names(text, lookup):
+    """Parse names on either side of the role. Never infer a whole list from a suffix."""
+    if not _HELPER_RE.search(text):
+        return []
+    aliases = {re.sub(r"\s+", "", a) for a, _, _ in lookup}
+    names = []
+    for m in _HELPER_RE.finditer(text):
+        before = re.split(r"[，,。；;！!？?\n]",text[:m.start()])[-1]
+        after = re.split(r"[。；;！!？?\n]",text[m.end():],1)[0]
+        field = _HELPER_FIELD.match(after)
+        if _NO_HELPER.search(before):
+            continue
+        if field:
+            parts = re.split(r"[，,]",after[field.end():])
+            group = parts[0]
+            for part in parts[1:]:
+                if part not in aliases and not _UNIT_SUFFIX_RE.search(part):
+                    break
+                group += "、" + part
+            if group in ("无","无需","无须","不涉及","不需要","无协办"):
+                continue
+        else:
+            group = re.split(r"(?:主办|牵头|主责|负责|协办|协同|配合|协助)[、及和与]",before)[-1]
+            group = re.sub(r"(?:负责|共同|联合|予以|全力|积极)+$", "", group)
+            if m[0] != "协办" and group not in aliases and not _UNIT_SUFFIX_RE.search(group):
+                # “配合完成工作”本身没有指定协办部门。
+                continue
+        group = _clean_unit_name(group)
+        # A full organization name may contain a conjunction itself.
+        parts = [group] if group in aliases else _UNIT_JOIN.split(group)
+        for raw in parts:
+            name = _clean_unit_name(raw)
+            if not name or len(name)>100:
+                name = "协办部门待核对"
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def parse_responsible_units(text: str, lookup=()) -> tuple[str | None, list[str]]:
+    """Normalize spacing only for recognition. Keep source text and offsets unchanged."""
+    text = re.sub(r"[^\S\n]+", "", text)
     owner_name: str | None = None
-    helpers: list[str] = []
     host = _OWNER_HOST_RE.search(text)
     if host:
         owner_name = _clean_unit_name(host.group(1))
@@ -261,43 +303,23 @@ def parse_responsible_units(text: str) -> tuple[str | None, list[str]]:
             lead_name = _clean_unit_name(lead.group(1))
             if _UNIT_SUFFIX_RE.search(lead_name):
                 owner_name = lead_name
-    for m in _HELPER_RE.finditer(text):
-        # 并列协办单位可能只有最后一个带“协办”，列席、参加不算协办。
-        group = [_clean_unit_name(m.group(1))]
-        before = text[:m.start()].rstrip()
-        if _UNIT_SUFFIX_RE.search(group[0]):
-            while before.endswith("、"):
-                prev = re.search(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})\s*、$", before)
-                if not prev or not _UNIT_SUFFIX_RE.search(prev.group(1)):
-                    break
-                group.insert(0, _clean_unit_name(prev.group(1)))
-                before = before[:prev.start()].rstrip()
-        for helper in group:
-            if helper and helper != owner_name and helper not in helpers:
-                helpers.append(helper)
-    return owner_name, helpers
+    return owner_name, _helper_names(text, lookup)
 
 
-def detect_owner_helpers(
-    text: str,
-    hits: list[dict],
-    dept_by_id: dict[int, dict],
-    lookup: list[tuple[str, int, str]] | None = None,
-) -> tuple[int | None, list[int]]:
-    """按分句判断主协办：X 牵头/负责 → 主办；X 配合/协办/协同 → 协办。"""
-    lookup = lookup or []
-    owner_name, helper_names = parse_responsible_units(text)
+def _helper_id(name,lookup):
+    # Ambiguous aliases must be reviewed instead of silently taking the first department.
+    ids = {did for alias,did,_ in lookup if re.sub(r"\s+", "", alias) == name}
+    return next(iter(ids)) if len(ids)==1 else None
+
+
+def detect_owner_helpers(text, hits, dept_by_id, lookup, owner_name, helper_names):
     owner_id = _match_dept_name(owner_name, lookup) if owner_name else None
-    helpers: list[int] = []
-    for helper_name in helper_names:
-        hid = _match_dept_name(helper_name, lookup)
-        if hid:
-            helpers.append(hid)
+    helpers = [hid for name in helper_names if (hid := _helper_id(name,lookup)) is not None]
 
     if not owner_name and helpers:
         # 仅写“财务资产部协办”时，不把第一个协办部门当成主办。
         owner_id = next((h["dept_id"] for h in hits if h["dept_id"] not in helpers), None)
-    if owner_name or helpers:
+    if owner_name or helper_names:
         # 已识别出主办单位时，即使该单位不在组织库，也不把协办部门误作主办。
         uniq_helpers = []
         for hid in helpers:
@@ -370,7 +392,11 @@ def derive_title(text: str) -> str:
     parts = [p.strip() for p in re.split(r"[，,；;。]", text) if p.strip()]
     cleaned: list[str] = []
     for p in parts:
-        if re.fullmatch(r".{0,20}(牵头|负责|主办|主责|配合|协办|协同|协助)$", p):
+        compact = re.sub(r"\s+", "", p)
+        role = _HELPER_RE.match(compact)
+        if role and _HELPER_FIELD.match(compact[role.end():]):
+            continue
+        if re.fullmatch(r".*(牵头|负责|主办|主责|配合|协办|协同|协助)", compact):
             continue
         p2 = p
         m = re.search(r"前(.*)$", p)
@@ -538,10 +564,11 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
 
 def _analyze_units(text, lookup, dept_by_id):
     hits = _find_depts(text, lookup)
-    owner_name, names = parse_responsible_units(text)
-    owner, matched = detect_owner_helpers(text, hits, dept_by_id, lookup)
-    unmatched = [name for name in names if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name, lookup)]
-    explicit = bool(matched or re.search(r"(?:无需|不需|无|不设)协办|协办(?:部门)?[：:]无", text))
+    owner_name, names = parse_responsible_units(text,lookup)
+    owner, matched = detect_owner_helpers(text,hits,dept_by_id,lookup,owner_name,names)
+    unmatched = [name for name in names if _helper_id(name,lookup) in (None,owner)]
+    compact = re.sub(r"\s+","",text)
+    explicit = bool(matched or re.search(r"(?:无需|无须|不需要|不需|无|不设)协办|协办(?:部门|单位)?[：:]无", compact))
     return owner_name, owner, hits, dict(matched_helpers=matched, unmatched_helpers=unmatched,
                                          helper_explicit=explicit)
 

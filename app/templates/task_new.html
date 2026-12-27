@@ -214,6 +214,7 @@
     };
   }
 
+  const helperParserVersion = 2; // Recheck older saved rows without changing the user's selections.
   function itemFromCandidate(c) {
     var it = {
       enabled: true,
@@ -227,7 +228,7 @@
       helper_dept_ids: (c.helper_dept_ids || []).slice(),
       matchedHelpers: c.matched_helpers || c.helper_dept_ids || [],
       hadHelperText: !!(c.helper_explicit || c.helper_dept_ids?.length),
-      checkedText: c.description || '',
+      checkedText: c.description || '', helperParser: helperParserVersion, hasUnknown: !!c.unmatched_helpers?.length,
       sourceLine: c.source_line,
       reviewHints: c.review_hints || [],
       unmatched: c.unmatched_helpers || [], resolved:false,
@@ -358,6 +359,8 @@
           item.hadHelperText = !!(item.hadHelperText || result.helper_explicit || matched.length);
           item.unmatched = unmatched;
           item.checkedText = check.text;
+          item.helperParser = helperParserVersion;
+          item.hasUnknown = !!result.unmatched_helpers.length;
           helperChecks.delete(item);
         }).catch(()=>{check.failed=true;})
         .finally(()=>{
@@ -388,7 +391,9 @@
     else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
     const checking=helperChecks.get(it);
     if (checking) errors.description=checking.failed ? '协办核对失败，请点击核对重试' : '正在核对协办部门…';
-    else if (it.hadHelperText && !it.helperResolution && !sameIds(it.matchedHelpers || [],it.helper_dept_ids))
+    else if (it.hadHelperText && !it.helperResolution && (it.hasUnknown
+      ? (it.matchedHelpers || []).some(id=>!it.helper_dept_ids.includes(id))
+      : !sameIds(it.matchedHelpers || [],it.helper_dept_ids)))
       errors.helperConflict = '请核对变更后的协办部门';
     else if (it.unmatched && it.unmatched.length && !it.resolved) errors.resolved = it.helper_dept_ids.length ? '请核对上方知会范围并勾选确认' : '请选择协办部门，或确认无需知会';
     if (it.helper_dept_ids.some(id => !(helperNames[id] || []).length)) errors.helper = '协办部门缺少知会人';
@@ -1002,8 +1007,10 @@
       item.matchedHelpers=(item.original.matchedHelpers || item.original.helper_dept_ids).slice();
       item.hadHelperText=!!(item.original.hadHelperText || item.matchedHelpers.length);
       item.checkedText=item.original.description;
+      item.hasUnknown=!!item.original.unmatched?.length;
       item.unmatched=(item.original.unmatched || []).slice();
       fields.forEach(key => { item[key] = key === 'helper_dept_ids' ? item.original[key].slice() : item.original[key]; });
+      if (item.original.helperParser!==helperParserVersion) checkHelpers(item);
     } else if (act === 'remove') {
       if (!(await DB.confirmDecision('从本次清单中移除？','移除',items[idx].title || '未命名事项','原始纪要不会改变。'))) return;
       items.splice(idx,1);
@@ -1036,7 +1043,7 @@
     items.forEach(item=>{
       if (pendingId) return;
       if (item.original?.helper_dept_ids?.length) item.hadHelperText=true;
-      if (item.checkedText!==item.description && (item.description || item.hadHelperText)) checkHelpers(item,true);
+      if ((item.helperParser!==helperParserVersion || item.checkedText!==item.description) && (item.description || item.hadHelperText)) checkHelpers(item,true);
     });
     active = saved.active || 0;
     sourceFileId = saved.file_id || null;

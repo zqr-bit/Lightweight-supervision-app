@@ -343,11 +343,85 @@ def _refresh_reminder(conn, n, task, now):
         return True
     # Delivery may occur days after queueing. Refresh remaining days, title and stage link.
     link = workflow.notification_link(conn,task,rid,n["kind"])
-    content = _reminder_content(task,line,link)
+    return _refresh_content(conn,n,task,line,link)
+
+
+def _refresh_content(conn,n,task,line,link):
+    content = workflow._msg(task,line,link)
     if (content,link) != (n["content"],n["link"]):
         conn.execute("UPDATE notifications SET content=?,link=? WHERE id=?", (content,link,n["id"]))
         n.update(content=content,link=link)
     return True
+
+
+def _refresh_event(conn, n, task):
+    """Match unsent action messages to the current recipient, stage and task."""
+    kind, rid, tid = n["kind"], n["recipient_id"], task["id"]
+    if kind not in ("assign_todo","assigned","task_amended","helper_notice"):
+        return True
+    if task["stage"] in workflow.TERMINAL_STAGES:
+        return False
+    if kind == "helper_notice":
+        if rid == task["reviewer_id"] or not any(
+                m["userid"] == rid for dep in workflow.get_helper_dept_ids(conn,tid)
+                for m in workflow.helper_recipients(conn,dep)):
+            return False
+        link = workflow.notification_link(conn,task,rid,kind)
+        return _refresh_content(conn,n,task,"【协办知会】仅供知悉，无需办理或回复。",link)
+
+    # A change-of-role notice has a different purpose from a current assignee's task.
+    key = n["dedup_key"] or ""
+    if kind == "task_amended" and key.endswith((":old",":old_assignee")):
+        worker = key.endswith(":old_assignee")
+        if rid == task["assignee_id" if worker else "reviewer_id"]:
+            return False
+        line = ("该事项经办人已调整，您不再担任经办人。" if worker else
+                "事项主办部门或审核人已调整，您不再担任该事项审核人。")
+        return _refresh_content(conn,n,task,line,workflow.notification_fallback_link(conn,task,rid))
+
+    reviewer = rid == task["reviewer_id"] and task["reviewer_active"]
+    worker = rid == task["assignee_id"] and task["assignee_active"]
+    if not (reviewer or worker):
+        return False
+    actionable = None
+    if reviewer and task["stage"] == "pending_assign":
+        actionable = "assign_todo"
+    elif worker and task["stage"] == "working":
+        actionable = "assigned"
+    if kind != "task_amended" and kind != actionable:
+        return False
+
+    # Prefer the actual assignment even during retry backoff. Only the latest correction
+    # survives when there is no assignment left. Never touch sent or historical rows.
+    rows = conn.execute("""SELECT * FROM notifications WHERE task_id=? AND recipient_id=?
+        AND status IN ('pending','failed') AND kind IN ('task_amended',?)
+        AND dedup_key NOT LIKE '%:old' AND dedup_key NOT LIKE '%:old_assignee'
+        ORDER BY id DESC""",(tid,rid,actionable or "")).fetchall()
+    if not rows:
+        return False
+    primary = next((row for row in rows if row["kind"]==actionable),rows[0])
+    target = n if primary["id"]==n["id"] else dict(primary)
+    for row in rows:
+        if row["id"] != target["id"]:
+            conn.execute("""UPDATE notifications SET status='cancelled',last_error='merged_into_current'
+                            WHERE id=?""",(row["id"],))
+    link = workflow.notification_link(conn,task,rid,target["kind"])
+    if target["kind"] == "task_amended":
+        line = "事项信息已更正，请按最新内容办理。"
+        if actionable == "assign_todo":
+            line = "事项信息已更正，请指定经办人。"
+        elif actionable == "assigned":
+            line = "事项信息已更正，请按最新要求填报。"
+    else:
+        line = ("事项信息已更正，请指定经办人。" if actionable=="assign_todo" else
+                "事项信息已更正，您是当前经办人，请按最新要求填报。")
+        if len(rows)==1 and target["link"]==link:
+            # Keep the original assignment/transfer wording if its entire envelope is current.
+            previous = target["content"].splitlines()
+            if len(previous)==4 and workflow._msg(task,previous[1],link)==target["content"]:
+                return True
+    _refresh_content(conn,target,task,line,link)
+    return target is n
 
 
 def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dict:
@@ -387,7 +461,7 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
                     )
                     summary["cancelled"] += 1
                     continue
-            if n["task_id"] and n["last_error"] != "recipient_changed":
+            if n["task_id"]:
                 member = workflow.user_context(conn, n["recipient_id"])
                 task = workflow._fetch_task_row(conn,n["task_id"])
                 if task and n["kind"].startswith("remind_") and not _refresh_reminder(conn,n,task,now):
@@ -399,6 +473,13 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
                         and n["kind"] != "task_amended"):
                     conn.execute("UPDATE notifications SET status='cancelled',last_error='access_changed' WHERE id=?", (n["id"],))
                     summary["cancelled"] += 1
+                    continue
+                if not _refresh_event(conn,n,task):
+                    if conn.execute("""UPDATE notifications SET status='cancelled',last_error='event_expired'
+                                       WHERE id=? AND status IN ('pending','failed')""",(n["id"],)).rowcount:
+                        summary["cancelled"] += 1
+                    else:
+                        summary["skipped"] += 1
                     continue
             attempts = int(n["attempts"]) + 1
             try:
@@ -438,6 +519,10 @@ def run_reminders(now: datetime | None = None) -> dict:
     now = now or now_bj()
     conn = db.get_conn()
     try:
+        if conn.execute("SELECT 1 FROM app_settings WHERE key='org_visibility_hold'").fetchone():
+            return {"blocked":"通讯录遗漏管理员，请核对可见范围并重新同步后再发送消息"}
+        if not config.DEV_MODE and not workflow.list_active_admins(conn):
+            return {"blocked":"当前没有可用管理员，请先完成授权并核对部门负责人"}
         gen = generate_reminders(conn, now)
         disp = dispatch_pending(conn, now)
         return {"now": to_iso(now), **gen, **disp}
@@ -465,11 +550,13 @@ def _main(argv=None) -> int:
     if args.cmd == "reminders":
         result = run_reminders(_parse_now(args.now))
         print(json.dumps(result, ensure_ascii=False))
-        return 0
+        return 2 if result.get("blocked") else 0
     if args.cmd == "sync-org":
         try:
             result = run_sync_org()
             print(json.dumps(result, ensure_ascii=False))
+            if not result["active_admins"]:
+                print("没有可用管理员。请先授予管理员权限并核对各部门负责人，再启用定时任务。",file=sys.stderr)
             return 0
         except wecom.WecomError as exc:
             print(f"企微通讯录同步未完成：{exc}", file=sys.stderr)
