@@ -1431,17 +1431,36 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
             not isinstance(n,str) or not n.strip() or len(n)>120 for n in unresolved):
         raise AppError(422, "VALIDATION_ERROR", "请核对协办部门名称")
     from . import minutes
-    unresolved = list(dict.fromkeys(unresolved + minutes.unmatched_helpers(conn,description)))
+    analysis = minutes.helper_analysis(conn,description)
+    unresolved = list(dict.fromkeys(unresolved + analysis["unmatched_helpers"]))
+    matched = analysis["matched_helpers"]
+    compare = analysis["helper_explicit"] or data.get("had_helper_text") is True
+    mismatch = compare and set(matched) != set(helper_ids)
+    resolution = data.get("helper_resolution") or {}
+    # An explicit override applies only to the exact text and both department lists reviewed.
+    valid = (isinstance(resolution,dict) and resolution.get("choice") in ("keep","description")
+             and resolution.get("description") == description
+             and resolution.get("selected_ids") == helper_ids and resolution.get("matched_ids") == matched
+             and (resolution["choice"] == "keep" or not mismatch))
+    if (mismatch or resolution) and not valid:
+        raise AppError(422, "HELPER_MISMATCH", "描述与所选协办部门不一致，请核对知会范围",
+                       {"field":"helperConflict","matched_helpers":matched,"unmatched_helpers":unresolved})
+
+    def department_names(ids):
+        return "、".join(conn.execute("SELECT name FROM departments WHERE dept_id=?", (hid,)).fetchone()["name"]
+                         for hid in ids) or "无"
+
     helper_note = ""
+    if valid:
+        choice = "保留当前选择" if resolution["choice"] == "keep" else "按描述更新"
+        helper_note = f"。协办核对（{choice}），描述识别「{department_names(matched)}」，实际知会「{department_names(helper_ids)}」"
     if unresolved:
         decision = data.get("helper_decision")
         if decision != ("selected" if helper_ids else "skip"):
             raise AppError(422, "HELPER_UNRESOLVED", "请核对未匹配的协办部门，选择知会部门或明确无需知会",
                            {"field":"resolved","unmatched_helpers":unresolved})
-        selected = [conn.execute("SELECT name FROM departments WHERE dept_id=?", (hid,)).fetchone()["name"]
-                    for hid in helper_ids]
-        helper_note = "。原文协办待匹配（" + "、".join(unresolved) + "），人工核对后" + (
-            "知会" + "、".join(selected) if selected else "本条无需知会")
+        helper_note += "。原文协办待匹配（" + "、".join(unresolved) + "），人工核对后" + (
+            "知会" + department_names(helper_ids) if helper_ids else "本条无需知会")
     return {
         "helper_note": helper_note,
         "title": title, "description": description, "source": source,
@@ -1937,6 +1956,12 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                    WHERE task_id=? AND kind IN ('remind_regular','remind_upcoming','remind_overdue')
                    AND status IN ('pending','failed')""", (task_id,)
             )
+        if restart or "title" in updates:
+            # Release only open slots. Keep prior cancellation reasons and sent history intact.
+            conn.execute("""UPDATE notifications SET status='cancelled', last_error='assignment_changed',
+                       dedup_key=dedup_key || ':prior:' || id
+                   WHERE task_id=? AND kind IN ('remind_upcoming','remind_overdue')
+                   AND status IN ('pending','failed')""", (task_id,))
         if action in ("approve_final", "cancel"):
             conn.execute(
                 """UPDATE notifications SET status = 'cancelled', last_error = ?

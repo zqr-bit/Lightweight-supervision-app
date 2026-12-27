@@ -20,12 +20,18 @@
         <p>原事项「{{ task.work_change.old_title }}」已改为「{{ task.title }}」。</p>
         {% endif %}
         <details><summary>查看变更记录</summary><p>{{ task.work_change.change_note }}</p></details>
-        {% if previous_draft %}
+        {% if draft_history %}
         <details id="previousDraft">
-          <summary>查看变更前的个人草稿（仅供查阅）</summary>
-          <p>{{ previous_draft.note }}</p>
-          {% for f in previous_draft.uploaded %}
-          <a class="text-link" href="/api/v1/files/{{ f.file_id|int }}" download>{{ f.name }}</a>
+          <summary>历史草稿 · 近 7 天 {{ draft_history|length }} 份（只读）</summary>
+          {% for entry in draft_history %}
+          <section>
+            <strong>{{ entry.title or '变更前事项' }}</strong>
+            <small>{{ entry.changed_at }} 变更</small>
+            <p>{{ entry.draft.note }}</p>
+            {% for f in entry.draft.uploaded %}
+            <a class="text-link" href="/api/v1/files/{{ f.file_id|int }}" download>{{ f.name }}</a>
+            {% endfor %}
+          </section>
           {% endfor %}
         </details>
         {% endif %}

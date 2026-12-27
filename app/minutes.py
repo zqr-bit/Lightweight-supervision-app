@@ -294,7 +294,10 @@ def detect_owner_helpers(
         if hid:
             helpers.append(hid)
 
-    if owner_name:
+    if not owner_name and helpers:
+        # 仅写“财务资产部协办”时，不把第一个协办部门当成主办。
+        owner_id = next((h["dept_id"] for h in hits if h["dept_id"] not in helpers), None)
+    if owner_name or helpers:
         # 已识别出主办单位时，即使该单位不在组织库，也不把协办部门误作主办。
         uniq_helpers = []
         for hid in helpers:
@@ -533,10 +536,22 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
     return extract_text_candidates(conn, filename, read_text(filename, content))
 
 
+def _analyze_units(text, lookup, dept_by_id):
+    hits = _find_depts(text, lookup)
+    owner_name, names = parse_responsible_units(text)
+    owner, matched = detect_owner_helpers(text, hits, dept_by_id, lookup)
+    unmatched = [name for name in names if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name, lookup)]
+    explicit = bool(matched or re.search(r"(?:无需|不需|无|不设)协办|协办(?:部门)?[：:]无", text))
+    return owner_name, owner, hits, dict(matched_helpers=matched, unmatched_helpers=unmatched,
+                                         helper_explicit=explicit)
+
+
+def helper_analysis(conn, text):
+    return _analyze_units(text, *_load_dept_lookup(conn))[3]
+
+
 def unmatched_helpers(conn, text):
-    lookup, _ = _load_dept_lookup(conn)
-    _, names = parse_responsible_units(text)
-    return [name for name in names if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name,lookup)]
+    return helper_analysis(conn, text)["unmatched_helpers"]
 
 
 def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
@@ -565,13 +580,12 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
         body = _strip_number_prefix(raw)
         if len(body) < 6:
             continue
-        hits = _find_depts(body, lookup)
+        owner_name, owner_id, hits, analysis = _analyze_units(body, lookup, dept_by_id)
         has_action = any(k in body for k in ACTION_KEYWORDS)
-        owner_name, _helper_names = parse_responsible_units(body)
         has_assignment = bool(owner_name or _ASSIGN_RE.search(body))
         if not hits and not has_action and not has_assignment:
             continue
-        owner_id, helper_ids = detect_owner_helpers(body, hits, dept_by_id, lookup)
+        helper_ids = analysis["matched_helpers"]
         type_id, type_name = suggest_type(body, source_name, type_ids)
         type_name = type_names.get(type_id,type_name)
         deadline = parse_deadline(body, meeting_date)
@@ -586,11 +600,9 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
         review = []
         if not owner_id:
             review.append("主办待匹配" + ("（" + owner_name + "）" if owner_name else ""))
-        unmatched = []
-        for name in _helper_names:
-            if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name, lookup):
-                unmatched.append(name)
-                review.append("协办待匹配（" + name + "）")
+        unmatched = analysis["unmatched_helpers"]
+        for name in unmatched:
+            review.append("协办待匹配（" + name + "）")
         if not deadline:
             review.append("截止日期待确认")
         if not meeting_date:
@@ -612,7 +624,7 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
             "suggested_due_on": due_on,
             "owner_dept_id": owner_id,
             "source_owner": owner_name,
-            "review_hints": review, "unmatched_helpers": unmatched,
+            "review_hints": review, **analysis,
             "owner_dept_name": dept_by_id[owner_id]["name"] if owner_id else None,
             "helper_dept_ids": helper_ids,
             "helper_names": helper_names,

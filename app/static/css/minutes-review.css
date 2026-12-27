@@ -95,6 +95,9 @@
 .field-error { color:#a22b1f; font-size:14px; line-height:1.5; }
 .checked [aria-invalid=true] { border-color:#b7392e; }
 .cc-check { background:#fff6e6; padding:12px; border-radius:8px; color:#854716; }
+.cc-diff [data-role=comparison] { white-space:pre-line; line-height:1.75; overflow-wrap:anywhere; }
+.cc-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; }
+.cc-actions .btn { min-height:42px; flex:1 1 auto; }
 .cc-check input { width:18px; height:18px; vertical-align:middle; }
 .optional-fields summary { cursor:pointer; font-size:14px; padding:10px 0; color:#346379; }
 .optional-fields[open] .field { margin-top:10px; }

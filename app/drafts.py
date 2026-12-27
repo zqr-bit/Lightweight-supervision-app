@@ -13,6 +13,17 @@ def load(conn, userid, key):
     return json.loads(row["body"]) if row else {}
 
 
+def archived_for(conn, userid, task_id, mode):
+    """Only this user's unexpired drafts for this task and form, newest change first."""
+    rows = conn.execute("""SELECT r.old_title,r.changed_at,d.body FROM task_rounds r
+        JOIN editor_drafts d ON d.draft_key='archived-' || r.event_id || ?
+        WHERE r.task_id=? AND d.userid=? AND d.updated_at>?
+        ORDER BY r.changed_at DESC,r.event_id DESC""",
+        (f"-fill-{task_id}-{mode}",task_id,userid,to_iso(now_bj()-timedelta(days=7)))).fetchall()
+    return [dict(title=row["old_title"],changed_at=row["changed_at"][:16].replace("T"," "),
+                 draft=json.loads(row["body"])) for row in rows]
+
+
 def _put(conn, userid, key, body):
     value = json.dumps(body,ensure_ascii=False)
     if len(value.encode()) > 2_000_000:

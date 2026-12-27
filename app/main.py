@@ -604,10 +604,12 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
         fill_mode = task.get("fill_mode") or "progress"
     ctx = base_ctx(request, user, active="home", banner_title=("申请闭环" if fill_mode == "close" else "填报进度"),
                    banner_summary=f"{task['code']} · {task['title']} · 截止 {task['due_on']}（{task['deadline_text']}）")
+    history = drafts.archived_for(conn,user["userid"],task_id,fill_mode)
     ctx.update({
         "task": task, "mode": fill_mode,
         "draft": drafts.load(conn,user["userid"],f"fill-{task_id}-{fill_mode}"),
-        "previous_draft": drafts.load(conn,user["userid"],f"archived-{task['round_id']}-fill-{task_id}-{fill_mode}"),
+        "draft_history": history,
+        "previous_draft": history[0]["draft"] if history else {},
         "last_note": last_note,
         "reviewer_name": task["reviewer_name"],
         "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
@@ -839,7 +841,7 @@ def api_check_helpers(request: Request, conn=Depends(get_conn), payload: dict = 
     if not user["can_create"]:
         raise AppError(403,"FORBIDDEN","仅建单人可核对协办")
     description = workflow._clean_text(payload.get("description"),"事项描述",required=False,max_len=2000)
-    return {"unmatched_helpers":minutes.unmatched_helpers(conn,description)}
+    return minutes.helper_analysis(conn,description)
 
 
 @app.post("/api/v1/minutes/extract")

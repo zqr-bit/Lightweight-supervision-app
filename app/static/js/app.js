@@ -42,7 +42,7 @@
       var e = (data && typeof data === 'object') ? data : {};
       throw {
         status: resp.status,
-        itemIndex:e.item_index, field:e.field, unmatched:e.unmatched_helpers,
+        itemIndex:e.item_index, field:e.field, unmatched:e.unmatched_helpers, matched:e.matched_helpers,
         code: e.code || 'HTTP_ERROR',
         message: e.message || ('请求失败（' + resp.status + '）')
       };

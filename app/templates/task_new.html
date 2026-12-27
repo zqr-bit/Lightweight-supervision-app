@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}新建督办事项{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=2">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=3">{% endblock %}
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
   <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传或手填</li>
@@ -225,6 +225,9 @@
       due_on: c.suggested_due_on || c.due_on || "",
       owner_dept_id: c.owner_dept_id || null,
       helper_dept_ids: (c.helper_dept_ids || []).slice(),
+      matchedHelpers: c.matched_helpers || c.helper_dept_ids || [],
+      hadHelperText: !!(c.helper_explicit || c.helper_dept_ids?.length),
+      checkedText: c.description || '',
       sourceLine: c.source_line,
       reviewHints: c.review_hints || [],
       unmatched: c.unmatched_helpers || [], resolved:false,
@@ -261,6 +264,11 @@
         '<label class="field field-full"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select><small class="reviewer-hint" data-role="reviewer"></small></label>' +
         '<div class="field field-full"><span>协办部门（仅知会，可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
 
+        '<div class="field field-full cc-check cc-diff" data-role="conflict" aria-live="polite" hidden>' +
+          '<strong>协办部门有变化</strong><div data-role="comparison"></div>' +
+          '<div class="cc-actions"><button type="button" class="btn btn-sm btn-primary" data-field="helperConflict" data-act="description">按描述更新</button>' +
+          '<button type="button" class="btn btn-sm btn-outline" data-act="keep">保留当前选择</button></div>' +
+        '</div><small class="field-full reviewer-hint is-ok" data-role="chosen" hidden></small>' +
         '<div data-role="resolution" class="field-full" hidden></div>' +
         '<label class="field field-full"><span>事项描述</span><textarea class="textarea" data-field="description" rows="3" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea></label>' +
       '</div><div class="row-nav"><button type="button" class="link-btn" data-act="prev">上一条</button>' +
@@ -284,7 +292,8 @@
       optional.innerHTML = '<summary>协办知会和事项描述（选填）</summary>';
       optional.open = !!(item.helper_dept_ids.length || item.description);
       card.querySelector('.form-grid').append(optional);
-      optional.append(card.querySelector('.chip-group').closest('.field'),card.querySelector('textarea').closest('.field'));
+      optional.append(card.querySelector('.chip-group').closest('.field'),card.querySelector('[data-role=conflict]'),
+        card.querySelector('[data-role=chosen]'),card.querySelector('[data-role=resolution]'),card.querySelector('textarea').closest('.field'));
     }
     updateCardReviewer(card, item);
     updateRow(card, item);
@@ -321,8 +330,14 @@
 
   // Use the same parser as dispatch. Superseded responses must not update an edited row.
   const helperChecks = new WeakMap();
-  function checkHelpers(item) {
-    item.resolved = false;
+  const decisionNames = {description:'按描述更新',keep:'保留当前选择'};
+  const sameIds = (a,b) => a.length===b.length && a.every(id=>b.includes(id));
+  const helperLabel = ids => ids.length ? ids.map(deptName).join('、') : '无';
+  function checkHelpers(item,restore=false) {
+    if (!restore) {
+      item.resolved = false;
+      item.helperResolution = null;
+    }
     const previous = helperChecks.get(item);
     if (previous) clearTimeout(previous.timer);
     const check = {text:item.description};
@@ -333,15 +348,24 @@
       check.request = DB.api('POST','/api/v1/minutes/check-helpers',{description:check.text})
         .then(result=>{
           if (helperChecks.get(item)!==check) return;
-          item.unmatched = [...new Set([...(item.original?.unmatched || []),...result.unmatched_helpers])];
+          const matched = result.matched_helpers || [];
+          const unmatched = [...new Set([...(item.original?.unmatched || []),...result.unmatched_helpers])];
+          if (!sameIds(item.matchedHelpers || [],matched) || !sameIds(item.unmatched || [],unmatched)) {
+            item.helperResolution = null;
+            item.resolved = false;
+          }
+          item.matchedHelpers = matched;
+          item.hadHelperText = !!(item.hadHelperText || result.helper_explicit || matched.length);
+          item.unmatched = unmatched;
+          item.checkedText = check.text;
           helperChecks.delete(item);
         }).catch(()=>{check.failed=true;})
         .finally(()=>{
           const card = itemList.children[items.indexOf(item)];
-          if (!card) return;
+          if (!card || (helperChecks.has(item) && helperChecks.get(item)!==check)) return;
           updateRow(card,item);
           updateCounts();
-          draft.edit();
+          if (!restore && !pendingId) draft.edit();
         });
       return check.request;
     };
@@ -364,6 +388,8 @@
     else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
     const checking=helperChecks.get(it);
     if (checking) errors.description=checking.failed ? '协办核对失败，请点击核对重试' : '正在核对协办部门…';
+    else if (it.hadHelperText && !it.helperResolution && !sameIds(it.matchedHelpers || [],it.helper_dept_ids))
+      errors.helperConflict = '请核对变更后的协办部门';
     else if (it.unmatched && it.unmatched.length && !it.resolved) errors.resolved = it.helper_dept_ids.length ? '请核对上方知会范围并勾选确认' : '请选择协办部门，或确认无需知会';
     if (it.helper_dept_ids.some(id => !(helperNames[id] || []).length)) errors.helper = '协办部门缺少知会人';
     return errors;
@@ -381,6 +407,22 @@
     const edited = fields.filter(key => changed(it,key));
     const state = card.querySelector('.row-state');
     const messages = Object.values(errors);
+    const conflict = card.querySelector('[data-role=conflict]');
+    conflict.hidden = !errors.helperConflict;
+    if (!conflict.hidden) {
+      const matched = it.matchedHelpers || [];
+      const overlap = matched.includes(it.owner_dept_id);
+      conflict.querySelector('[data-role=comparison]').textContent =
+        '描述识别　' + helperLabel(matched) + '\n当前勾选　' + helperLabel(it.helper_dept_ids) +
+        (overlap ? '\n主办和协办不能相同，请修改描述或保留当前选择。' : '');
+      conflict.querySelector('[data-act=description]').disabled = overlap;
+      conflict.querySelectorAll('button').forEach(button => button.removeAttribute('data-field'));
+      conflict.querySelector('button:enabled').dataset.field = 'helperConflict';
+    }
+    const chosen = card.querySelector('[data-role=chosen]');
+    chosen.hidden = !it.helperResolution;
+    chosen.textContent = it.helperResolution ? '已核对 · '+decisionNames[it.helperResolution.choice]+' · '+
+      (it.helper_dept_ids.length ? '仅知会 '+helperLabel(it.helper_dept_ids) : '无需知会') : '';
     const box=card.querySelector('[data-role=resolution]');
     box.hidden=!(it.unmatched && it.unmatched.length) || helperChecks.has(it);
     if (!box.hidden) {
@@ -407,7 +449,7 @@
     hints.hidden = !hints.textContent;
     card.querySelectorAll('[data-field]').forEach(input => {
       const key = input.dataset.field;
-      if (key === 'enabled') return;
+      if (key === 'enabled' || input.tagName === 'BUTTON') return;
       input.classList.toggle('corrected', edited.includes(key));
       input.setAttribute('aria-invalid', String(!!errors[key]));
       let msg = input.closest('.field').querySelector('.field-error');
@@ -562,6 +604,8 @@
         due_on: it.due_on,
         owner_dept_id: Number(it.owner_dept_id),
         helper_dept_ids: it.helper_dept_ids.map(Number),
+        had_helper_text: it.hadHelperText || undefined,
+        helper_resolution: it.helperResolution || undefined,
         unmatched_helpers: it.unmatched || [],
         helper_decision: it.resolved ? (it.helper_dept_ids.length ? 'selected' : 'skip') : null,
         source_file_id: sourceFileId
@@ -582,6 +626,7 @@
           '<div class="confirm-title"><span class="confirm-no">' + (n + 1) + '</span>' + DB.escapeHtml(String(it.title || '').trim()) + '</div>' +
           '<div class="confirm-meta">' + DB.escapeHtml(typeName(it.type_id)) + ' · 主办 ' + DB.escapeHtml(deptName(it.owner_dept_id)) +
             (helpers.length ? ' · 仅知会 ' + DB.escapeHtml(helpers.join('、')) : '') +
+            (it.helperResolution ? ' · '+ decisionNames[it.helperResolution.choice] + (helpers.length ? '' : '，无需知会') : '') +
             (it.resolved ? ' · 原文协办「'+DB.escapeHtml(it.unmatched.join('、'))+'」已核对，'+(helpers.length?'按所选部门知会':'本条无需知会') : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
         '</div>' +
@@ -759,11 +804,16 @@
       }
       pendingId = null;
       backBtn.disabled = false;
-      if (sending && e.code==='HELPER_UNRESOLVED' && Number.isInteger(e.itemIndex)) {
+      if (sending && ['HELPER_UNRESOLVED','HELPER_MISMATCH'].includes(e.code) && Number.isInteger(e.itemIndex)) {
         const item=items.filter(it=>it.enabled)[e.itemIndex];
         if (item) {
           item.resolved=false;
-          if (e.unmatched?.length) item.unmatched=e.unmatched;
+          if (Array.isArray(e.unmatched)) item.unmatched=e.unmatched;
+          if (e.code==='HELPER_MISMATCH') {
+            item.helperResolution=null;
+            item.matchedHelpers=e.matched || [];
+            item.hadHelperText=true;
+          }
           missingOnly=false;
           active=items.indexOf(item);
           goStep2();
@@ -771,7 +821,8 @@
           card.classList.add('checked');
           updateRow(card,item);
           DB.showError(itemsError,'第 '+(active+1)+' 条 · 请核对协办部门，已保留填写内容。');
-          const input=card.querySelector('[data-field=resolved]') || card.querySelector('[data-helper]:checked');
+          const input=card.querySelector('[data-role=conflict]:not([hidden]) [data-field=helperConflict]') ||
+            card.querySelector('[data-field=resolved]') || card.querySelector('[data-helper]:checked');
           if (input) {
             const optional=input.closest('details');
             if (optional) optional.open=true;
@@ -879,6 +930,7 @@
     DB.clearError(itemsError);
     if (t.hasAttribute('data-helper')) {
       item.resolved = false;
+      item.helperResolution = null;
       item.helper_dept_ids = Array.from(card.querySelectorAll('[data-helper]:checked'), cb => Number(cb.dataset.helper));
     } else {
       const field = t.dataset.field;
@@ -889,6 +941,7 @@
         card.classList.toggle('is-off', !item.enabled);
       } else if (field === 'owner_dept_id') {
         item.resolved=false;
+        item.helperResolution=null;
         item.owner_dept_id = t.value ? Number(t.value) : null;
         item.helper_dept_ids = item.helper_dept_ids.filter(id => id !== item.owner_dept_id);
         card.querySelectorAll('[data-helper]').forEach(cb => {
@@ -923,11 +976,32 @@
       if (items[target]) openItem(target,true);
       return;
     }
+    if (act === 'description' || act === 'keep') {
+      const item = items[idx];
+      if (!problems(item).helperConflict) return;
+      if (act === 'description') {
+        item.helper_dept_ids = item.matchedHelpers.slice();
+        item.resolved = false;
+        card.querySelectorAll('[data-helper]').forEach(cb => {
+          cb.checked = item.helper_dept_ids.includes(Number(cb.dataset.helper));
+        });
+      }
+      item.helperResolution = {choice:act,description:item.description.trim(),
+        matched_ids:item.matchedHelpers.slice(),selected_ids:item.helper_dept_ids.slice()};
+      updateRow(card,item);
+      updateCounts();
+      draft.edit();
+      return;
+    }
     if (act === 'restore') {
       const item = items[idx];
       if (!(await DB.confirmDecision('恢复识别值？','恢复识别值',item.title,'此条的人工修改将被替换，勾选状态保持不变。'))) return;
       item.resolved=false;
       helperChecks.delete(item);
+      item.helperResolution=null;
+      item.matchedHelpers=(item.original.matchedHelpers || item.original.helper_dept_ids).slice();
+      item.hadHelperText=!!(item.original.hadHelperText || item.matchedHelpers.length);
+      item.checkedText=item.original.description;
       item.unmatched=(item.original.unmatched || []).slice();
       fields.forEach(key => { item[key] = key === 'helper_dept_ids' ? item.original[key].slice() : item.original[key]; });
     } else if (act === 'remove') {
@@ -960,7 +1034,9 @@
     restoring = true;
     items = saved.items;
     items.forEach(item=>{
-      if (!pendingId && !item.resolved && item.description && item.description!==item.original?.description) checkHelpers(item);
+      if (pendingId) return;
+      if (item.original?.helper_dept_ids?.length) item.hadHelperText=true;
+      if (item.checkedText!==item.description && (item.description || item.hadHelperText)) checkHelpers(item,true);
     });
     active = saved.active || 0;
     sourceFileId = saved.file_id || null;

@@ -12,6 +12,7 @@
     rem:{task_id}:regular:{YYYYMMDDHHMM}:{recipient}      周期提醒（按计划时间）
     rem:{task_id}:upcoming:{recipient}:{due_on}           临期预警（提前 lead_days 天）
     rem:{task_id}:overdue:{recipient}:{slot_date}         逾期提醒（按 overdue_every_days 间隔）
+    变更办理轮次后，新预警在 task_id 后增加 :round:{event_id}，区分同截止日的不同项目。
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import json
 import sys
 from datetime import date, datetime, timedelta
 
-from . import config, db, wecom, workflow
+from . import config, db, rounds, signatures, wecom, workflow
 from .timeutil import TZ, at, now_bj, parse_iso, to_iso
 
 SYSTEM_ACTOR = "system"
@@ -144,20 +145,83 @@ def _confirmation_covered(conn, task, slot, now):
     return bool(notice)
 
 
+def _monthly_line(conn, task, rid, month, follow):
+    prefix = "再次提醒 · " if follow else ""
+    if task["stage"] == "progress_review":
+        report = conn.execute("""SELECT created_at FROM events WHERE task_id=? AND id>?
+            AND actor_id=? AND action='report' ORDER BY id DESC LIMIT 1""",
+            (task["id"],rounds.boundary(conn,task["id"]),task["assignee_id"])).fetchone()
+        if not report:
+            return prefix + "阶段报告待您确认。"
+        submitted = report["created_at"][:10]
+        return f"{prefix}{submitted[:7]} 阶段报告待您确认（提交于 {submitted}）。"
+    text = "请督促经办人提交阶段报告" if rid == task["reviewer_id"] else "请填报阶段进展、存在问题和下一步计划"
+    return f"{prefix}{month} {text}。"
+
+
+def _rule(task):
+    try:
+        return workflow.validate_reminder(workflow.reminder_rule(task))
+    except workflow.AppError:
+        return dict(workflow.DEFAULT_REMINDER)
+
+
+def _alerts(conn, task, rule, now, admins, waiting):
+    """Recompute the current deadline slot and recipients both at scan and at delivery."""
+    due = date.fromisoformat(task["due_on"])
+    today = now.date()
+    t = rule.get("time", "09:00")
+    if today <= due:
+        lead = int(rule.get("lead_days", 3) or 0)
+        if now < at(due - timedelta(days=lead), t):
+            return {}
+        days = (due - today).days
+        when = "今天到期" if days == 0 else f"将于 {due} 到期（剩余 {days} 天）"
+        kind, slot = "upcoming", due
+        line = f"【临期预警】{when}，请抓紧办理。"
+    else:
+        every = max(1, int(rule.get("overdue_every_days", 1) or 1))
+        elapsed = (today - due).days
+        n = (elapsed - int(now < at(today, t))) // every
+        if n < 1:
+            return {}
+        kind, slot = "overdue", due + timedelta(days=n * every)
+        line = f"【逾期提醒】已逾期 {elapsed} 天（截止 {due}），请查看当前办理进度。"
+
+    targets = list(admins) if task["stage"] == "final_review" else []
+    if task["stage"] != "pending_assign" and task["assignee_active"]:
+        targets.append(task["assignee_id"])
+    if task["reviewer_active"]:
+        targets.append(task["reviewer_id"])
+    tid = task["id"]
+    current = rounds.current(conn, tid)
+    prefix = f"rem:{tid}"
+    legacy = set()
+    if current:
+        # Pre-upgrade alerts queued in this same round must retain delivery and retry state.
+        legacy = {row["dedup_key"] for row in conn.execute("""SELECT dedup_key FROM notifications
+            WHERE task_id=? AND kind=? AND created_at>=? AND status IN ('pending','failed','sent')
+            AND dedup_key LIKE ?""", (tid,"remind_"+kind,current["changed_at"],f"{prefix}:{kind}:%"))}
+    alerts = {}
+    for rid in workflow.unique_nonempty(targets + waiting):
+        suffix = f":{kind}:{rid}:{slot}"
+        key = prefix + suffix
+        if current and key not in legacy:
+            key = f"{prefix}:round:{current['event_id']}{suffix}"
+        alerts[rid] = ("remind_"+kind, line, key)
+    return alerts
+
+
 def generate_reminders(conn, now: datetime | None = None) -> dict:
     """扫描未销号事项，按类型规则生成待发提醒（INSERT OR IGNORE 去重）。返回新增条数。"""
     now = now or now_bj()
-    from . import signatures
     created = 0
     with db.tx(conn):
         admin_ids = workflow.list_active_admins(conn)
         rows = conn.execute(workflow._TASK_SELECT + " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.id").fetchall()
         for r in rows:
             task = dict(r)
-            try:
-                rule = workflow.validate_reminder(workflow.reminder_rule(task))
-            except workflow.AppError:
-                rule = dict(workflow.DEFAULT_REMINDER)
+            rule = _rule(task)
             created_dt = parse_iso(task["created_at"])
             tid = task["id"]
             last_event = workflow._last_events_map(conn, [tid]).get(tid)
@@ -193,61 +257,19 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
                 month = slot.strftime("%Y-%m")
                 confirmed = workflow.monthly_confirmed(conn, task, now.date())
                 if not confirmed:
-                    reviewing = task["stage"] == "progress_review"
                     follow = now >= slot + timedelta(days=3)
                     key = "follow" if follow else "first"
                     for rid in _regular_recipients(task, recipients):
-                        if reviewing:
-                            text = "阶段报告待您确认"
-                        elif rid == task["reviewer_id"]:
-                            text = "请督促经办人提交阶段报告"
-                        else:
-                            text = "请填报阶段进展、存在问题和下一步计划"
-                        prefix = "再次提醒 · " if follow else ""
-                        add(rid,"remind_regular",f"{prefix}{month} {text}。",f"rem:{tid}:monthly:{month}:{key}:{task['stage']}:{rid}")
+                        line = _monthly_line(conn,task,rid,month,follow)
+                        add(rid,"remind_regular",line,f"rem:{tid}:monthly:{month}:{key}:{task['stage']}:{rid}")
                 slot = None
             if slot is not None:
                 line = "事项正在签批，请及时处理。" if waiting else _regular_line(task)
                 for rid in waiting or _regular_recipients(task, recipients):
                     add(rid, "remind_regular", line, f"rem:{tid}:regular:{slot.strftime('%Y%m%d%H%M')}:{rid}")
 
-            # 临期、逾期提醒对象：经办人 + 主办部门负责人（待指派时仅负责人）
-            # 待复核时额外通知战略经营部，保留经办人和主办负责人
-            if task["stage"] == "pending_assign":
-                remind_to = [task["reviewer_id"]]
-            elif task["stage"] == "final_review":
-                remind_to = workflow.unique_nonempty(list(admin_ids) + [task["assignee_id"], task["reviewer_id"]])
-            else:
-                remind_to = workflow.unique_nonempty([task["assignee_id"], task["reviewer_id"]])
-            remind_to = workflow.unique_nonempty(remind_to + waiting)
-            due = date.fromisoformat(task["due_on"])
-            today = now.date()
-            t = rule.get("time", "09:00")
-            lead_days = int(rule.get("lead_days", 3) or 0)
-            every = max(1, int(rule.get("overdue_every_days", 1) or 1))
-
-            # 2) 临期预警：到期日前 lead_days 天的规则时刻发出一次
-            planned_date = due - timedelta(days=lead_days)
-            planned_dt = at(planned_date, t)
-            if planned_dt <= now and today <= due:
-                days_left = (due - today).days
-                when = "今天到期" if days_left == 0 else f"将于 {task['due_on']} 到期（剩余 {days_left} 天）"
-                line = f"【临期预警】{when}，请抓紧办理。"
-                for rid in remind_to:
-                    add(rid, "remind_upcoming", line, f"rem:{tid}:upcoming:{rid}:{task['due_on']}")
-
-            # 3) 逾期提醒：逾期后每 overdue_every_days 天一次
-            elapsed = (today - due).days
-            if elapsed >= 1:
-                n = elapsed // every
-                slot_date = due + timedelta(days=n * every)
-                if at(slot_date, t) > now:
-                    n -= 1
-                    slot_date = due + timedelta(days=n * every)
-                if n >= 1 and now >= at(slot_date, t):
-                    line = f"【逾期提醒】已逾期 {elapsed} 天（截止 {task['due_on']}），请查看当前办理进度。"
-                    for rid in remind_to:
-                        add(rid, "remind_overdue", line, f"rem:{tid}:overdue:{rid}:{slot_date.isoformat()}")
+            for rid, alert in _alerts(conn,task,rule,now,admin_ids,waiting).items():
+                add(rid, *alert)
     return {"planned": created, "scanned": len(rows)}
 
 
@@ -274,7 +296,6 @@ def _mock_send(conn, notification: dict, now: datetime) -> None:
 
 
 def _current_reminder(conn, n, task, now):
-    from . import signatures
     rid = n["recipient_id"]
     admins = [uid for uid in workflow.list_active_admins(conn) if uid not in (task["assignee_id"],task["reviewer_id"])]
     expected = signatures.pending(conn,task["id"]) if task["sign_pending"] else _regular_recipients(task,admins)
@@ -301,6 +322,32 @@ def _current_reminder(conn, n, task, now):
     expected_line = "事项正在签批，请及时处理。" if task["sign_pending"] else _regular_line(task)
     return (key == f"rem:{task['id']}:regular:{slot:%Y%m%d%H%M}:{rid}" and
             n["content"] == _reminder_content(task,expected_line,n["link"]))
+
+
+def _refresh_reminder(conn, n, task, now):
+    rid = n["recipient_id"]
+    if n["kind"] == "remind_regular":
+        if not _current_reminder(conn,n,task,now):
+            return False
+        if ":monthly:" not in (n["dedup_key"] or ""):
+            return True
+        line = _monthly_line(conn,task,rid,now.strftime("%Y-%m"),":follow:" in n["dedup_key"])
+    elif n["kind"] in ("remind_upcoming","remind_overdue"):
+        waiting = signatures.pending(conn,task["id"]) if task["sign_pending"] else []
+        admins = workflow.list_active_admins(conn) if task["stage"] == "final_review" else []
+        alert = _alerts(conn,task,_rule(task),now,admins,waiting).get(rid)
+        if not alert or n["kind"] != alert[0] or n["dedup_key"] != alert[2]:
+            return False
+        line = alert[1]
+    else:
+        return True
+    # Delivery may occur days after queueing. Refresh remaining days, title and stage link.
+    link = workflow.notification_link(conn,task,rid,n["kind"])
+    content = _reminder_content(task,line,link)
+    if (content,link) != (n["content"],n["link"]):
+        conn.execute("UPDATE notifications SET content=?,link=? WHERE id=?", (content,link,n["id"]))
+        n.update(content=content,link=link)
+    return True
 
 
 def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dict:
@@ -343,8 +390,9 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
             if n["task_id"] and n["last_error"] != "recipient_changed":
                 member = workflow.user_context(conn, n["recipient_id"])
                 task = workflow._fetch_task_row(conn,n["task_id"])
-                if task and n["kind"] == "remind_regular" and not _current_reminder(conn,n,task,now):
-                    conn.execute("UPDATE notifications SET status='cancelled',last_error='reminder_expired' WHERE id=?", (n["id"],))
+                if task and n["kind"].startswith("remind_") and not _refresh_reminder(conn,n,task,now):
+                    conn.execute("""UPDATE notifications SET status='cancelled',last_error='reminder_expired',
+                                    dedup_key=dedup_key || ':expired:' || id WHERE id=?""", (n["id"],))
                     summary["cancelled"] += 1
                     continue
                 if not member or not task or (not workflow.can_view_task(conn,member,task)
