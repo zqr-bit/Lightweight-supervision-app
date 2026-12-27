@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}新建督办事项{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=1">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=2">{% endblock %}
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
   <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传或手填</li>
@@ -8,6 +8,14 @@
   <li class="step" data-step="3"><span class="step-no">3</span>确认并批量派发</li>
 </ol>
 
+<section class="panel" id="receiptPanel" hidden aria-live="polite">
+  <div class="panel-head"><h2 class="panel-title" id="receiptHeading"></h2>
+    <a class="text-link" href="/tasks/new" id="newBatch">继续建单</a></div>
+  <div class="panel-body">
+    <p class="form-hint">已生成督办单，待负责人指派。通知已入队，企微送达情况以发送记录为准。</p>
+    <div id="receiptList"></div>
+  </div>
+</section>
 <section class="panel" id="uploadPanel">
   <div class="panel-head">
     <h2 class="panel-title">上传会议纪要</h2>
@@ -41,6 +49,7 @@
   </div>
   <div class="panel-body">
     <div class="inline-info" id="extractNoteBox" hidden></div>
+    <div class="form-hint" id="draftStatus" role="status"></div>
     <div class="bulk-bar">
       <button type="button" id="checkAllBtn" class="link-btn">全选</button>
       <button type="button" id="uncheckAllBtn" class="link-btn">清空选择</button>
@@ -69,7 +78,7 @@
 <section class="panel" id="confirmPanel" hidden>
   <div class="panel-head">
     <h2 class="panel-title">确认并批量派发</h2>
-    <span class="panel-hint">确认后一次建单派发，并直接通知各主办部门负责人指定经办人</span>
+    <span class="panel-hint">确认后生成督办单，提交给各主办部门负责人指定经办人</span>
   </div>
   <div class="panel-body">
     <div class="inline-error" id="dispatchError" hidden role="alert"></div>
@@ -115,6 +124,34 @@
   var origin = el('originPane'), layout = el('checkLayout'), missingBtn = el('missingBtn');
   var confirmPanel = el('confirmPanel'), confirmSummary = el('confirmSummary');
   var dispatchError = el('dispatchError');
+
+  const saved = {{ draft|tojson }};
+  const userId = {{ user.userid|tojson }};
+  let pendingId = saved.pending || null, receipt = saved.receipt || [], restoring = false;
+  const draft = DB.draft('new', userId, saved, () => ({
+    file_id:sourceFileId, name:sourceFileNameSync, active, items, pending:pendingId, receipt
+  }), el('draftStatus'));
+
+  function showReceipt(rows) {
+    if (el('lastReceipt')) {
+      el('receiptPanel').querySelector('.panel-body').append(el('receiptList'));
+      el('lastReceipt').remove();
+    }
+    el('receiptPanel').hidden = !rows.length;
+    el('receiptHeading').textContent = '已派发 ' + rows.length + ' 条';
+    el('newBatch').hidden = !!items.length;
+    el('receiptList').replaceChildren();
+    rows.forEach(row => {
+      const link = document.createElement('a');
+      link.className = 'receipt-link';
+      link.href = '/tasks/'+Number(row.id);
+      const title = document.createElement('strong'), meta = document.createElement('span');
+      title.textContent = row.code + ' · ' + row.title;
+      meta.textContent = row.owner_dept_name + ' · ' + row.reviewer_name + ' ›';
+      link.append(title,meta);
+      el('receiptList').append(link);
+    });
+  }
 
   var typeOptions = '<option value="">请选择类型</option>' + types.map(function (t) {
     return '<option value="' + t.id + '">' + DB.escapeHtml(t.name) + '</option>';
@@ -190,6 +227,7 @@
       helper_dept_ids: (c.helper_dept_ids || []).slice(),
       sourceLine: c.source_line,
       reviewHints: c.review_hints || [],
+      unmatched: c.unmatched_helpers || [], resolved:false,
       confidence: c.confidence || '',
       confidence_label: c.confidence_label || CONF_LABEL[c.confidence] || ''
     };
@@ -223,6 +261,9 @@
         '<label class="field field-full"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select><small class="reviewer-hint" data-role="reviewer"></small></label>' +
         '<div class="field field-full"><span>协办部门（仅知会，可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
 
+        (item.unmatched && item.unmatched.length ?
+          '<label class="field field-full cc-check"><span>原文协办未匹配 · '+ DB.escapeHtml(item.unmatched.join('、')) +
+          '</span><span><input type="checkbox" data-field="resolved"> <b data-role="decision"></b></span></label>' : '') +
         '<label class="field field-full"><span>事项描述</span><textarea class="textarea" data-field="description" rows="3" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea></label>' +
       '</div><div class="row-nav"><button type="button" class="link-btn" data-act="prev">上一条</button>' +
       '<button type="button" class="link-btn" data-act="next">下一条</button></div></div>';
@@ -239,6 +280,14 @@
       var hid = Number(cb.getAttribute('data-helper'));
       cb.checked = item.helper_dept_ids.indexOf(hid) >= 0 && hid !== Number(item.owner_dept_id);
     });
+    if (!item.original && !sourceFileId && !item.unmatched) {
+      const optional = document.createElement('details');
+      optional.className = 'field-full optional-fields';
+      optional.innerHTML = '<summary>协办知会和事项描述（选填）</summary>';
+      optional.open = !!(item.helper_dept_ids.length || item.description);
+      card.querySelector('.form-grid').append(optional);
+      optional.append(card.querySelector('.chip-group').closest('.field'),card.querySelector('textarea').closest('.field'));
+    }
     updateCardReviewer(card, item);
     updateRow(card, item);
     return card;
@@ -256,9 +305,12 @@
       return;
     }
     var rv = reviewerMap[String(item.owner_dept_id)];
-    if (rv) {
+    if (rv && !rv.has_assignees) {
+      hint.classList.add('is-warn');
+      hint.textContent = '暂无可指定经办人，请更换部门或联系管理员补充人员。';
+    } else if (rv) {
       hint.classList.add('is-ok');
-      hint.textContent = '派发后直接通知 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
+      hint.textContent = '待 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
     } else {
       hint.classList.add('is-warn');
       hint.textContent = '该部门未设置部门负责人，无法派发。';
@@ -282,6 +334,8 @@
     else if (it.due_on < it.occurred_on) errors.due_on = '截止日期不能早于产生时间';
     if (!it.owner_dept_id) errors.owner_dept_id = '选择主办部门';
     else if (!reviewerMap[it.owner_dept_id]) errors.owner_dept_id = '主办部门缺少负责人';
+    else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
+    if (it.unmatched && it.unmatched.length && !it.resolved) errors.resolved = '请核对原文中的协办部门并确认知会选择';
     if (it.helper_dept_ids.some(id => !(helperNames[id] || []).length)) errors.helper = '协办部门缺少知会人';
     return errors;
   }
@@ -298,7 +352,13 @@
     const edited = fields.filter(key => changed(it,key));
     const state = card.querySelector('.row-state');
     const messages = Object.values(errors);
-    const unmapped = (it.reviewHints || []).filter(h => h.startsWith('协办待匹配') ||
+    const resolution = card.querySelector('[data-field=resolved]');
+    if (resolution) {
+      resolution.checked = !!it.resolved;
+      card.querySelector('[data-role=decision]').textContent = it.helper_dept_ids.length ?
+        '已核对，仅知会 ' + it.helper_dept_ids.map(deptName).join('、') : '已核对，本条无需知会';
+    }
+    const unmapped = (it.reviewHints || []).filter(h => (!it.resolved && h.startsWith('协办待匹配')) ||
                      (!it.owner_dept_id && h.startsWith('主办待匹配')));
     card.classList.toggle('needs-work', !!messages.length);
     card.classList.toggle('edited', !!edited.length);
@@ -315,6 +375,17 @@
       if (key === 'enabled') return;
       input.classList.toggle('corrected', edited.includes(key));
       input.setAttribute('aria-invalid', String(!!errors[key]));
+      let msg = input.closest('.field').querySelector('.field-error');
+      if (!msg) {
+        msg = document.createElement('small');
+        msg.id = 'error-'+card.dataset.idx+'-'+key;
+        msg.className = 'field-error';
+        input.closest('.field').append(msg);
+      }
+      msg.textContent = errors[key] || '';
+      msg.hidden = !errors[key] || !card.classList.contains('checked');
+      if (msg.hidden) input.removeAttribute('aria-describedby');
+      else input.setAttribute('aria-describedby',msg.id);
     });
     card.querySelector('.chip-group').classList.toggle('corrected',edited.includes('helper_dept_ids'));
   }
@@ -398,6 +469,7 @@
       };
     }
     showOrigin();
+    updateCounts();
     if (scroll && card) card.scrollIntoView({block:'start'});
   }
 
@@ -411,6 +483,14 @@
     missingBtn.disabled = !count && !missingOnly;
     missingBtn.setAttribute('aria-pressed',String(missingOnly));
     pickCount.textContent = '已选 ' + on + ' / ' + total + (pending ? ' · ' + pending + ' 条待补' : ' 条');
+    const hidden = items.filter((it,i) => it.enabled && itemList.children[i]?.hidden).length;
+    if (missingOnly) pickCount.textContent = '当前选中 ' + (on-hidden) + ' 条 · 筛选外已选 ' + hidden + ' 条';
+    const solo = !sourceFileId && total===1;
+    ['checkAllBtn','uncheckAllBtn','readyBtn','missingBtn'].forEach(id=>{ el(id).hidden=solo; });
+    el('checkAllBtn').textContent = missingOnly ? '全选当前' : '全选';
+    el('uncheckAllBtn').textContent = missingOnly ? '取消当前选择' : '清空选择';
+    el('readyBtn').textContent = missingOnly ? '仅选全部完整项' : '仅选完整项';
+    nextBtn.textContent = '核对已选 ' + on + ' 条';
     nextBtn.disabled = !on;
     dispatchBtn.textContent = '确认派发 ' + on + ' 条';
   }
@@ -424,6 +504,7 @@
     itemsPanel.hidden = false;
     updateCounts();
     openItem(Math.max(0,Math.min(active,items.length-1)), false);
+    if (!restoring) draft.edit();
   }
 
   function validateEnabled() {
@@ -446,6 +527,8 @@
         due_on: it.due_on,
         owner_dept_id: Number(it.owner_dept_id),
         helper_dept_ids: it.helper_dept_ids.map(Number),
+        unmatched_helpers: it.unmatched || [],
+        helper_decision: it.resolved ? (it.helper_dept_ids.length ? 'selected' : 'skip') : null,
         source_file_id: sourceFileId
       };
     });
@@ -464,6 +547,7 @@
           '<div class="confirm-title"><span class="confirm-no">' + (n + 1) + '</span>' + DB.escapeHtml(String(it.title || '').trim()) + '</div>' +
           '<div class="confirm-meta">' + DB.escapeHtml(typeName(it.type_id)) + ' · 主办 ' + DB.escapeHtml(deptName(it.owner_dept_id)) +
             (helpers.length ? ' · 仅知会 ' + DB.escapeHtml(helpers.join('、')) : '') +
+            (it.resolved ? ' · 原文协办「'+DB.escapeHtml(it.unmatched.join('、'))+'」已核对，'+(helpers.length?'按所选部门知会':'本条无需知会') : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
         '</div>' +
         '<div class="confirm-reviewer">派发至：' + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
@@ -471,13 +555,13 @@
       '</div>';
     }).join('');
     confirmSummary.innerHTML = '<p class="confirm-lead">本次派发 ' + list.length + ' 条' +
-      (list.length < items.length ? '，另有 ' + (items.length-list.length) + ' 条未勾选，派发后留在当前页面，可继续补录。刷新或离开页面后不保留' : '') + '。</p>' + rows;
+      (list.length < items.length ? '，另有 ' + (items.length-list.length) + ' 条未勾选，自动保存 7 天，可继续补录' : '') + '。</p>' + rows;
     updateCounts();
   }
 
   confirmSummary.addEventListener('click', function(ev) {
     const revise = ev.target.closest('[data-revise]');
-    if (!revise || busy) return;
+    if (!revise || busy || pendingId) return;
     missingOnly = false;
     active = Number(revise.dataset.revise);
     goStep2();
@@ -498,10 +582,18 @@
     if (err) {
       DB.showError(itemsError, err.message);
       if (err.index >= 0) {
-        openItem(err.index,true);
+        openItem(err.index,false);
         const card = itemList.children[err.index];
         const input = card.querySelector(err.field==='helper'?'[data-helper]:checked':'[data-field="'+err.field+'"]');
-        if (input) input.focus({preventScroll:true});
+        card.classList.add('checked');
+        updateRow(card,items[err.index]);
+        if (input) {
+          const options = input.closest('details');
+          if (options) options.open = true;
+          input.focus({preventScroll:true});
+          const target = input.closest('.field') || input;
+          target.scrollIntoView({block:'center',behavior:'instant'});
+        }
       }
       return;
     }
@@ -517,6 +609,8 @@
   function renderCandidates(res) {
     active = 0;
     missingOnly = false;
+    receipt = [];
+    showReceipt(receipt);
     sourceText = res.source_text || '';
     items = (res.candidates || []).map(itemFromCandidate);
     if (!items.length) items.push(blankItem());
@@ -578,30 +672,54 @@
     if (err) { DB.showError(dispatchError, err.message); return; }
     busy = true;
     backBtn.disabled = true;
-    DB.setBusy(dispatchBtn, true, '正在派发…');
+    DB.setBusy(dispatchBtn,true,'正在派发…');
+    let sending = false;
     try {
-      var res = await DB.api('POST', '/api/v1/tasks/batch', { items: payloadItems() });
-      const remaining = items.filter(it => !it.enabled);
-      if (remaining.length) {
-        items = remaining;
-        active = 0;
-        missingOnly = false;
-        busy = false;
-        backBtn.disabled = false;
-        DB.setBusy(dispatchBtn, false);
-        DB.clearError(itemsError);
-        extractNoteBox.textContent = '已派发 ' + res.count + ' 条。其余 ' + items.length + ' 条仍未勾选，补齐后请勾选派发。离开或刷新页面后不保留。';
-        extractNoteBox.hidden = false;
-        extractNoteBox.classList.add('batch-success');
-        goStep2();
+      if (!pendingId) {
+        pendingId = DB.newId();
+        draft.edit();
+      }
+      await draft.flush();
+      sending = true;
+      const res = await DB.api('POST','/api/v1/tasks/batch',{items:payloadItems(),request_id:pendingId,userid:userId});
+      if (!res || !Array.isArray(res.items)) throw new Error('回执不完整');
+      draft.committed(pendingId);
+      pendingId = null;
+      items = items.filter(it => !it.enabled);
+      receipt = res.items;
+      active = 0;
+      missingOnly = false;
+      busy = backBtn.disabled = false;
+      DB.setBusy(dispatchBtn,false);
+      confirmPanel.hidden = true;
+      if (!items.length && receipt.length === 1) {
+        DB.go('/tasks/'+receipt[0].id, '已派发，待 '+receipt[0].reviewer_name+' 指派。通知已入队。');
         return;
       }
-      DB.go('{{ after_dispatch_url }}', '已批量建单派发 ' + res.count + ' 条，待主办部门负责人指定经办人');
-    } catch (e) {
+      showReceipt(receipt);
+      if (items.length) {
+        extractNoteBox.textContent = '已派发 ' + res.count + ' 条，剩余 ' + items.length + ' 条草稿已保存，请核对并勾选。';
+        extractNoteBox.hidden = false;
+        extractNoteBox.classList.add('batch-success');
+        restoring = true;
+        goStep2();
+        restoring = false;
+        el('draftStatus').textContent = '草稿已保存 · 保留 7 天';
+      } else {
+        el('steps').hidden = true;
+        el('receiptPanel').scrollIntoView({block:'start'});
+      }
+    } catch(e) {
       busy = false;
+      DB.setBusy(dispatchBtn,false);
+      if (sending && (!e.status || e.status >= 500)) {
+        dispatchBtn.textContent = '重试并取回回执';
+        DB.showError(dispatchError,'未收到派发回执。请重试，系统将按原批次核对，不会重复建单。');
+        return;
+      }
+      pendingId = null;
       backBtn.disabled = false;
-      DB.setBusy(dispatchBtn, false);
-      DB.showError(dispatchError, e.message || '批量派发失败，请稍后重试');
+      DB.showError(dispatchError,e.message || '派发失败，请重新核对');
     }
   }
 
@@ -621,6 +739,8 @@
   });
 
   el('skipUploadBtn').addEventListener('click', function () {
+    receipt = [];
+    showReceipt(receipt);
     if (!items.length) items.push(blankItem());
     goStep2();
     var first = itemList.querySelector('[data-field="title"]');
@@ -633,8 +753,11 @@
     active = 0; sourceText=''; missingOnly=false;
     DB.clearError(itemsError);
     items = [];
+    receipt = [];
+    showReceipt(receipt);
     sourceFileId = null;
     sourceFileNameSync = '';
+    draft.edit();
     fileInput.value = '';
     DB.clearError(extractError);
     extractNoteBox.classList.remove('batch-success');
@@ -662,12 +785,12 @@
   });
 
   el('checkAllBtn').addEventListener('click', function () {
-    items.forEach(function (it) { it.enabled = true; });
+    items.forEach((it,i) => { if (!itemList.children[i].hidden) it.enabled=true; });
     renderAll();
   });
 
   el('uncheckAllBtn').addEventListener('click', function () {
-    items.forEach(function (it) { it.enabled = false; });
+    items.forEach((it,i) => { if (!itemList.children[i].hidden) it.enabled=false; });
     renderAll();
   });
 
@@ -693,14 +816,17 @@
     if (!item) return;
     DB.clearError(itemsError);
     if (t.hasAttribute('data-helper')) {
+      item.resolved = false;
       item.helper_dept_ids = Array.from(card.querySelectorAll('[data-helper]:checked'), cb => Number(cb.dataset.helper));
     } else {
       const field = t.dataset.field;
       if (!field) return;
-      if (field === 'enabled') {
+      if (field === 'resolved') item.resolved=t.checked;
+      else if (field === 'enabled') {
         item.enabled = t.checked;
         card.classList.toggle('is-off', !item.enabled);
       } else if (field === 'owner_dept_id') {
+        item.resolved=false;
         item.owner_dept_id = t.value ? Number(t.value) : null;
         item.helper_dept_ids = item.helper_dept_ids.filter(id => id !== item.owner_dept_id);
         card.querySelectorAll('[data-helper]').forEach(cb => {
@@ -712,6 +838,7 @@
     }
     updateRow(card,item);
     updateCounts();
+    draft.edit();
   }
 
   itemList.addEventListener('input', onItemEdit);
@@ -734,6 +861,7 @@
     if (act === 'restore') {
       const item = items[idx];
       if (!(await DB.confirmDecision('恢复识别值？','恢复识别值',item.title,'此条的人工修改将被替换，勾选状态保持不变。'))) return;
+      item.resolved=false;
       fields.forEach(key => { item[key] = key === 'helper_dept_ids' ? item.original[key].slice() : item.original[key]; });
     } else if (act === 'remove') {
       if (!(await DB.confirmDecision('从本次清单中移除？','移除',items[idx].title || '未命名事项','原始纪要不会改变。'))) return;
@@ -748,6 +876,42 @@
   dispatchBtn.addEventListener('click', dispatchAll);
 
   setStep(1);
+  if (receipt.length && !saved.items?.length) {
+    showReceipt(receipt);
+    el('newBatch').hidden = true;
+    el('receiptHeading').textContent = '上次已派发 ' + receipt.length + ' 条';
+    // Only expand the last receipt on request when starting another batch.
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '查看上次派发的 ' + receipt.length + ' 条回执';
+    details.append(summary,el('receiptList'));
+    el('receiptPanel').hidden = true;
+    uploadPanel.querySelector('.panel-body').append(details);
+    details.id = 'lastReceipt';
+  }
+  if (saved.items && saved.items.length) {
+    restoring = true;
+    items = saved.items;
+    active = saved.active || 0;
+    sourceFileId = saved.file_id || null;
+    sourceFileNameSync = saved.name || '';
+    showReceipt(receipt);
+    goStep2();
+    restoring = false;
+    el('draftStatus').textContent = '已恢复上次核对的 ' + items.length + ' 条草稿 · 保留 7 天';
+    if (pendingId) {
+      goConfirm();
+      backBtn.disabled = true;
+      dispatchBtn.textContent = '重试并取回回执';
+      DB.showError(dispatchError,'上次派发未取回回执，请按原批次重试。');
+    }
+    if (sourceFileId) {
+      const id = sourceFileId;
+      DB.api('POST','/api/v1/minutes/extract',{file_id:id}).then(res=>{
+        if (sourceFileId === id) { sourceText=res.source_text || ''; showOrigin(); }
+      }).catch(()=>{DB.showError(itemsError,'原文暂时无法加载，已保留人工修改。请下载原件核对。');});
+    }
+  }
 })();
 </script>
 {% endblock %}

@@ -93,7 +93,9 @@
         <p class="action-lead muted">已派发给主办部门负责人 {{ t.reviewer_name }}，等待其指定经办人。</p>
         {% endif %}
 
-        {% if 'assign' in acts %}
+        {% if 'assign' in acts and not t.assignees %}
+        <p class="inline-warn">主办部门暂无可指定经办人。请联系管理员补充人员或更正主办部门。</p>
+        {% elif 'assign' in acts %}
         <div class="action-block">
           <p class="action-lead"><strong>{{ t.title }}</strong><br>{{ t.owner_dept_name }} · {{ t.due_on }} 截止</p>
           <label class="field">
@@ -158,9 +160,11 @@
 
         {% if 'amend' in acts %}
         <details class="reject-box" id="amendBox">
-          <summary>更正事项信息 · 调整截止日期</summary>
+          {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
+          <summary>{{ '调整截止日期' if owner_locked else '更正事项信息 · 调整截止日期' }}</summary>
+          {% if owner_locked %}<p class="form-hint">审核中仅可改期。更换事项或经办人，请先退回并重新提报。</p>{% endif %}
           <p class="form-hint">改期后按新日期提醒和统计，原日期与改期原因保留在办理记录中。</p>
-          <label class="field"><span>标题</span><input class="input" id="amendTitle" maxlength="120" value="{{ t.title }}"></label>
+          <label class="field"><span>标题</span><input class="input" id="amendTitle"{% if owner_locked %} disabled{% endif %} maxlength="120" value="{{ t.title }}"></label>
           <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
           <label class="field">
             {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
@@ -172,7 +176,7 @@
           {% if t.assignee_id %}
           <label class="field">
             <span>经办人（更改主办部门时须属于新部门，不变可留空）</span>
-            <select class="select" id="amendAssignee">
+            <select class="select" id="amendAssignee"{% if owner_locked %} disabled{% endif %}>
               <option value="">保持不变（{{ t.assignee_name }}）</option>
               {% for m in t.amend_assignees %}<option value="{{ m.userid }}" data-dept="{{ m.dept_id }}">{{ m.name }} · {{ m.dept_name }}{% if m.is_leader %}（负责人）{% endif %}</option>{% endfor %}
             </select>
@@ -306,7 +310,10 @@
       owner_dept_id: Number(document.getElementById('amendOwner').value),
       note: document.getElementById('amendNote').value
     };
-    if (amendAssignee && amendAssignee.value) payload.assignee_id = amendAssignee.value;
+    if (amendOwner.disabled) {
+      delete payload.title;
+      delete payload.owner_dept_id;
+    } else if (amendAssignee && amendAssignee.value) payload.assignee_id = amendAssignee.value;
     const oldDue = {{ task.due_on|tojson }};
     if (payload.due_on !== oldDue) {
       if (!payload.due_on || !payload.note.trim()) {
@@ -314,12 +321,16 @@
         document.getElementById(!payload.due_on ? 'amendDue' : 'amendNote').focus();
         return;
       }
-      if (!await DB.confirmDecision('确认调整截止日期？','确认改期',payload.title,
+      if (!await DB.confirmDecision('确认调整截止日期？','确认改期',payload.title || {{ task.title|tojson }},
           oldDue + ' → ' + payload.due_on + ' · ' + payload.note)) return;
       run(amendBtn,payload,'截止日期已调整，提醒将按新日期执行');
       return;
     }
-    run(amendBtn, payload, '已更正事项信息', true);
+    if (amendOwner.disabled) return DB.showError(errEl,'请选择新的截止日期并填写改期原因');
+    if (await DB.confirmDecision('确认更正事项？','保存更正',payload.title,
+        '原事项为「' + {{ task.title|tojson }} + '」' + (payload.assignee_id ? '，经办人调整为 ' + amendAssignee.selectedOptions[0].textContent : ''))) {
+      run(amendBtn, payload, '已更正事项信息');
+    }
   });
   var cancelBtn = document.getElementById('cancelBtn');
   if (cancelBtn) cancelBtn.addEventListener('click', function () {

@@ -533,6 +533,12 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
     return extract_text_candidates(conn, filename, read_text(filename, content))
 
 
+def unmatched_helpers(conn, text):
+    lookup, _ = _load_dept_lookup(conn)
+    _, names = parse_responsible_units(text)
+    return [name for name in names if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name,lookup)]
+
+
 def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
     """共用同一份文本生成原文预览与候选事项。"""
     if not text or not text.strip():
@@ -544,7 +550,14 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
     if lines and ("纪要" in lines[0] or "会议" in lines[0]) and len(lines[0]) <= 80:
         meeting_name = lines[0]
     source_name = f"{filename} {meeting_name}"
-    type_ids = {r["name"]: r["id"] for r in conn.execute("SELECT id, name FROM task_types WHERE active = 1").fetchall()}
+    from .workflow import is_annual
+    types = [dict(r) for r in conn.execute("SELECT * FROM task_types WHERE active=1 ORDER BY id").fetchall()]
+    type_ids = {r["name"]:r["id"] for r in types}
+    type_names = {r["id"]:r["name"] for r in types}
+    for row in types:
+        if is_annual(row):
+            type_ids["年度专项"] = row["id"]
+            break
     lookup, dept_by_id = _load_dept_lookup(conn)
     raw_items = _split_items(text)
     candidates: list[dict] = []
@@ -560,6 +573,7 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
             continue
         owner_id, helper_ids = detect_owner_helpers(body, hits, dept_by_id, lookup)
         type_id, type_name = suggest_type(body, source_name, type_ids)
+        type_name = type_names.get(type_id,type_name)
         deadline = parse_deadline(body, meeting_date)
         # 无责任部门且无截止日期的综述句不作为待办候选；正式纪要中的主办事项仍保留
         if not owner_id and not deadline and not has_assignment:
@@ -572,8 +586,10 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
         review = []
         if not owner_id:
             review.append("主办待匹配" + ("（" + owner_name + "）" if owner_name else ""))
+        unmatched = []
         for name in _helper_names:
             if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name, lookup):
+                unmatched.append(name)
                 review.append("协办待匹配（" + name + "）")
         if not deadline:
             review.append("截止日期待确认")
@@ -596,7 +612,7 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
             "suggested_due_on": due_on,
             "owner_dept_id": owner_id,
             "source_owner": owner_name,
-            "review_hints": review,
+            "review_hints": review, "unmatched_helpers": unmatched,
             "owner_dept_name": dept_by_id[owner_id]["name"] if owner_id else None,
             "helper_dept_ids": helper_ids,
             "helper_names": helper_names,

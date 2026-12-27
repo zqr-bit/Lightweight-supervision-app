@@ -51,7 +51,7 @@
 
 {% if f_bucket %}
 <div class="bucket-strip">
-  当前清单：<strong>{{ bucket_label }}</strong> · 统计日 {{ f_as_of }}
+  当前清单：<strong>{{ bucket_label }}</strong> · 统计日 {{ f_as_of }}{% if f_bucket != "overdue" %} · 详情展示当前状态，启用变更记录前的历史可能不完整{% endif %}
   <a class="text-link" href="{{ clear_bucket_url }}">清除口径</a>
 </div>
 {% else %}

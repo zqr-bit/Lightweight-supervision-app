@@ -91,3 +91,18 @@
  #originText{height:clamp(155px,29dvh,270px)}
  .small-origin[open] #locateBtn:disabled{display:none}
 }
+
+.field-error { color:#a22b1f; font-size:14px; line-height:1.5; }
+.checked [aria-invalid=true] { border-color:#b7392e; }
+.cc-check { background:#fff6e6; padding:12px; border-radius:8px; color:#854716; }
+.cc-check input { width:18px; height:18px; vertical-align:middle; }
+.optional-fields summary { cursor:pointer; font-size:14px; padding:10px 0; color:#346379; }
+.optional-fields[open] .field { margin-top:10px; }
+.receipt-link { display:flex; flex-wrap:wrap; gap:6px 18px; padding:14px 0; align-items:baseline;
+  justify-content:space-between; border-bottom:1px solid #dce6ea; color:#13384d; overflow-wrap:anywhere; }
+.receipt-link span { color:#046688; font-size:14px; }
+.receipt-link:hover strong { text-decoration:underline; }
+#draftStatus { min-height:1.5em; font-size:13px; margin-bottom:6px; }
+#pickCount { overflow-wrap:anywhere; }
+#nextBtn { flex-shrink:0; }
+@media(max-width:420px) { #pickCount {font-size:12px;} #nextBtn {padding-inline:10px;} }

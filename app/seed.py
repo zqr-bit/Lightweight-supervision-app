@@ -84,7 +84,7 @@ SETTINGS = [
 TASK_TYPES = [
     ("周度", {"period": "weekly", "weekday": 1, "time": "09:00", "lead_days": 3, "overdue_every_days": 1}),
     ("月度", {"period": "monthly", "day": 1, "time": "09:00", "lead_days": 3, "overdue_every_days": 1}),
-    ("年度专项", {"period": "monthly", "day": 5, "time": "09:00", "lead_days": 7, "overdue_every_days": 3}),
+    ("年度专项", {"annual_followup": True, "period": "monthly", "day": 5, "time": "09:00", "lead_days": 7, "overdue_every_days": 3}),
     ("挂牌", {"period": "weekly", "weekday": 1, "time": "09:00", "lead_days": 5, "overdue_every_days": 1}),
 ]
 

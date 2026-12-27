@@ -158,17 +158,16 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
 
             # 1) 周期提醒（按类型规则）
             slot = _latest_slot(rule, created_dt, now)
-            annual = task["type_name"] == "年度专项" and rule.get("period") == "monthly"
+            annual = workflow.is_annual(task)
+            if task["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
+                slot = None
             if annual and (now.date() > date.fromisoformat(task["due_on"]) or
                            (slot and (slot.year, slot.month) != (now.year, now.month))):
                 slot = None
             if annual and slot and task["stage"] in ("working", "progress_review"):
                 # 以当月填报和确认事件为依据。退回后重新催办，不把月报漏报算作事项逾期。
                 month = slot.strftime("%Y-%m")
-                latest = conn.execute("""SELECT action FROM events WHERE task_id=? AND created_at>=?
-                    AND created_at<=? AND action IN ('report','reject','transfer','assign')
-                    ORDER BY id DESC LIMIT 1""", (tid, month+"-01T00:00:00+08:00",to_iso(now))).fetchone()
-                confirmed = task["stage"] == "working" and latest and latest["action"] == "report"
+                confirmed = workflow.monthly_confirmed(conn, task, now.date())
                 if not confirmed:
                     reviewing = task["stage"] == "progress_review"
                     follow = now >= slot + timedelta(days=3)
@@ -250,6 +249,36 @@ def _mock_send(conn, notification: dict, now: datetime) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _current_reminder(conn, n, task, now):
+    from . import signatures
+    rid = n["recipient_id"]
+    admins = [uid for uid in workflow.list_active_admins(conn) if uid not in (task["assignee_id"],task["reviewer_id"])]
+    expected = signatures.pending(conn,task["id"]) if task["sign_pending"] else _regular_recipients(task,admins)
+    if rid not in expected or (rid == task["reviewer_id"] and not task["reviewer_active"]) or (
+            rid == task["assignee_id"] and not task["assignee_active"]):
+        return False
+    if task["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
+        return False
+    key = n["dedup_key"] or ""
+    if not key.startswith("rem:"):
+        return True
+    rule = workflow.reminder_rule(task)
+    slot = _latest_slot(rule, parse_iso(task["created_at"]), now)
+    if not slot:
+        return False
+    if workflow.is_annual(task) and (now.date() > date.fromisoformat(task["due_on"])
+            or slot.strftime("%Y-%m") != now.strftime("%Y-%m")):
+        return False
+    if workflow.is_annual(task) and task["stage"] in ("progress_review","working"):
+        if workflow.monthly_confirmed(conn,task,now.date()):
+            return False
+        phase = "follow" if now >= slot + timedelta(days=3) else "first"
+        return key == f"rem:{task['id']}:monthly:{slot:%Y-%m}:{phase}:{task['stage']}:{rid}"
+    expected_line = "事项正在签批，请及时处理。" if task["sign_pending"] else _regular_line(task)
+    return (key == f"rem:{task['id']}:regular:{slot:%Y%m%d%H%M}:{rid}" and
+            n["content"] == _reminder_content(task,expected_line,n["link"]))
+
+
 def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dict:
     """发送待发/失败待重试的消息。
 
@@ -290,6 +319,10 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
             if n["task_id"] and n["last_error"] != "recipient_changed":
                 member = workflow.user_context(conn, n["recipient_id"])
                 task = workflow._fetch_task_row(conn,n["task_id"])
+                if task and n["kind"] == "remind_regular" and not _current_reminder(conn,n,task,now):
+                    conn.execute("UPDATE notifications SET status='cancelled',last_error='reminder_expired' WHERE id=?", (n["id"],))
+                    summary["cancelled"] += 1
+                    continue
                 if not member or not task or (not workflow.can_view_task(conn,member,task)
                         and n["kind"] != "task_amended"):
                     conn.execute("UPDATE notifications SET status='cancelled',last_error='access_changed' WHERE id=?", (n["id"],))

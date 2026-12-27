@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import config, db, jobs, minutes, wecom, workflow
+from . import config, db, drafts, jobs, minutes, wecom, workflow
 from .timeutil import cn_date, md, now_bj, today_bj
 from .workflow import AppError
 
@@ -546,6 +546,7 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
         rv = reviewers.get(d["dept_id"])
         reviewer_json[str(d["dept_id"])] = None if not rv else {
             "userid": rv["userid"], "name": rv["name"],
+            "has_assignees": bool(workflow.assignee_candidates(conn, d["dept_id"], rv["userid"])),
             "source_label": "部门负责人" if rv["source"] == "leader" else "指定审核人",
         }
     samples = []
@@ -558,6 +559,7 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
         "reviewer_json": reviewer_json,
+        "draft": drafts.load(conn,user["userid"],"new"),
         "helper_names": {
             str(d["dept_id"]): [m["name"] for m in workflow.helper_recipients(conn, d["dept_id"])]
             for d in depts
@@ -566,8 +568,6 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
         "default_due": (today + __import__("datetime").timedelta(days=7)).isoformat(),
         "allowed_exts": "PDF、Word(docx)、文本(txt/md)",
         "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
-        # 管理员派发后去看待指定清单；战略经营部其他成员回首页查看自己派出的事项
-        "after_dispatch_url": "/ledger?stage=pending_assign" if user["is_admin"] else "/",
     })
     return render(request, "task_new.html", ctx)
 
@@ -610,6 +610,7 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
                    banner_summary=f"{task['code']} · {task['title']} · 截止 {task['due_on']}（{task['deadline_text']}）")
     ctx.update({
         "task": task, "mode": fill_mode,
+        "draft": drafts.load(conn,user["userid"],f"fill-{task_id}-{fill_mode}"),
         "last_note": last_note,
         "reviewer_name": task["reviewer_name"],
         "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
@@ -742,7 +743,11 @@ def _config_transfers(conn, user: dict) -> list[dict]:
         workflow._TASK_SELECT +
         " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.due_on, t.id"
     ).fetchall()
-    tasks = [dict(r) for r in rows if not r["reviewer_active"] or (r["assignee_id"] and not r["assignee_active"])]
+    tasks = []
+    for r in rows:
+        missing = r["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,r["owner_dept_id"],r["reviewer_id"])
+        if missing or not r["reviewer_active"] or (r["assignee_id"] and not r["assignee_active"]):
+            tasks.append(dict(r, no_candidates=missing))
     ids = [t["id"] for t in tasks]
     helpers = workflow._helpers_map(conn, ids)
     last_events = workflow._last_events_map(conn, ids)
@@ -757,7 +762,7 @@ def _config_transfers(conn, user: dict) -> list[dict]:
         d["reviewer_disabled"] = t["reviewer_id"] in disabled
         d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
         d["reviewer_inactive"] = not bool(t["reviewer_active"])
-        d["candidate_assignees"] = [m for m in workflow.dept_members(conn, t["owner_dept_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["assignee_inactive"] else []
+        d["candidate_assignees"] = [m for m in workflow.assignee_candidates(conn, t["owner_dept_id"],t["reviewer_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["assignee_inactive"] else []
         d["candidate_reviewers"] = [m for m in workflow.reviewer_candidates(conn, t["owner_dept_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["reviewer_inactive"] else []
         out.append(d)
     return out
@@ -856,10 +861,15 @@ def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict 
     return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note, "source_text": text}
 
 
+@app.post("/api/v1/drafts/{key}")
+def api_save_draft(request: Request, key: str, conn=Depends(get_conn), payload: dict = Body(...)):
+    return drafts.save(conn, api_user(request,conn), key, payload)
+
+
 @app.post("/api/v1/tasks")
 def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
-    res = workflow.create_task(conn, user["userid"], payload)
+    res = workflow.create_task(conn, user["userid"], payload, request_id=request.headers.get("Idempotency-Key"))
     if config.DEV_MODE:
         jobs.dispatch_pending(conn)
     return JSONResponse(res, status_code=201)
@@ -868,7 +878,10 @@ def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Bo
 @app.post("/api/v1/tasks/batch")
 def api_create_tasks_batch(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
-    res = workflow.create_tasks_batch(conn, user["userid"], payload.get("items"))
+    if payload.get("userid",user["userid"]) != user["userid"]:
+        raise AppError(403,"ACCOUNT_CHANGED","登录账号已切换，请重新打开页面")
+    res = workflow.create_tasks_batch(conn, user["userid"], payload.get("items"),
+                                      request_id=request.headers.get("Idempotency-Key") or payload.get("request_id"))
     if config.DEV_MODE:
         jobs.dispatch_pending(conn)
     return JSONResponse(res, status_code=201)

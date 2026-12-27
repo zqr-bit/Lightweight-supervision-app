@@ -53,8 +53,8 @@ def test_strategy_dept_member_can_create_and_dispatch(conn, client):
     assert 'href="/admin/config"' not in home.text
     new_page = client.get("/tasks/new")
     assert new_page.status_code == 200
-    # 非管理员派发后回首页（无台账权限），管理员仍跳待指定清单
-    assert "DB.go('/', " in new_page.text
+    # 建单人可直接从回执打开派发结果，无需台账权限。
+    assert 'id="receiptPanel"' in new_page.text and "DB.go('/tasks/'" in new_page.text
     assert client.get("/admin/config").status_code == 403
 
     content = "一、电力营销部负责 12 月绿电交易电量预测及申报，请于 2026-11-20 前完成。\n".encode("utf-8")
@@ -74,6 +74,9 @@ def test_strategy_dept_member_can_create_and_dispatch(conn, client):
     # 派发仍自动落到各主办部门负责人：李强（工程管理部）、赵敏（电力营销部）
     assert [it["reviewer_id"] for it in body["items"]] == ["liqiang", "zhaomin"]
     task_ids = [it["id"] for it in body["items"]]
+    for row in body["items"]:
+        page = client.get(f"/tasks/{row['id']}")
+        assert page.status_code == 200 and row["code"] in page.text and row["reviewer_name"] in page.text
     rows = conn.execute(
         f"SELECT created_by FROM tasks WHERE id IN ({','.join('?' * len(task_ids))})", task_ids
     ).fetchall()

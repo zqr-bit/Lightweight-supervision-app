@@ -24,6 +24,7 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
 
 _TABLES_IN_DROP_ORDER = [
+    "dispatch_receipts", "editor_drafts", "task_history",
     "reviewer_holds", "task_signers", "notifications", "event_files", "events", "task_helpers", "tasks",
     "files", "task_types", "app_settings", "roles", "memberships", "users", "departments",
 ]
@@ -232,6 +233,17 @@ def migrate_db(conn: sqlite3.Connection | None = None) -> None:
             conn.close()
 
 
+def _upgrade_annual_policy(conn):
+    # Only infer the original built-in name once. Later edits keep the stored policy.
+    if conn.execute("SELECT 1 FROM app_settings WHERE key = 'annual_policy_v1'").fetchone():
+        return
+    for row in conn.execute("SELECT id,reminder_json FROM task_types WHERE name='年度专项'").fetchall():
+        rule = json.loads(row["reminder_json"])
+        rule.setdefault("annual_followup", True)
+        conn.execute("UPDATE task_types SET reminder_json=? WHERE id=?", (json.dumps(rule),row["id"]))
+    conn.execute("INSERT INTO app_settings (key,value) VALUES ('annual_policy_v1','1')")
+
+
 def init_db() -> None:
     """按 schema.sql 建表（幂等），并对已有库执行兼容迁移。"""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -246,10 +258,13 @@ def init_db() -> None:
                     for name, rule in TASK_TYPES:
                         conn.execute("INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, 1)",
                                      (name, json.dumps(rule, ensure_ascii=False)))
+                _upgrade_annual_policy(conn)
             return
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA journal_mode = WAL")
         migrate_db(conn)
+        with tx(conn):
+            _upgrade_annual_policy(conn)
     finally:
         conn.close()
 

@@ -57,6 +57,14 @@ def test_persona_relay(client, conn, late, returns, owner):
             home = as_user(uid).get("/")
             assert home.status_code == 200
             mine = [t for t in home.context["items"] if t["id"] == tid]
+            if uid == current == worker and body["type_id"] == 3:
+                history = conn.execute("SELECT action FROM events WHERE task_id=? ORDER BY id DESC LIMIT 1",(tid,)).fetchone()
+                if history["action"] == "confirm_progress":
+                    assert not mine
+                    related = client.get("/?tab=related")
+                    assert "本月已确认" in related.text
+                    assert f'/tasks/{tid}/fill?mode=close' in related.text
+                    continue
             assert bool(mine) == (uid == current), (uid, current, version)
             if mine:
                 target = mine[0]["my_action"]["href"]

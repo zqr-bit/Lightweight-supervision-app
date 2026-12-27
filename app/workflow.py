@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import re
 from datetime import date, datetime, timedelta
@@ -325,6 +326,18 @@ def dept_members(conn, dept_id: int) -> list[dict]:
            WHERE m.dept_id = ? AND u.active = 1 ORDER BY m.is_leader DESC, u.userid""",
         (dept_id,),
     ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def assignee_candidates(conn, dept_id: int, reviewer_id: str) -> list[dict]:
+    exec_dept = org_settings(conn)["exec_dept_id"]
+    rows = conn.execute("""SELECT u.userid,u.name,u.position,m.is_leader FROM memberships m
+        JOIN users u ON u.userid=m.userid JOIN departments d ON d.dept_id=m.dept_id
+        WHERE m.dept_id=? AND u.active=1 AND d.active=1 AND u.userid<>? AND (
+          EXISTS (SELECT 1 FROM roles r WHERE r.userid=u.userid AND r.role='admin') OR
+          (NOT EXISTS (SELECT 1 FROM roles r WHERE r.userid=u.userid AND r.role='exec')
+           AND NOT EXISTS (SELECT 1 FROM memberships e WHERE e.userid=u.userid AND e.dept_id=?)))
+        ORDER BY m.is_leader DESC,u.userid""", (dept_id,reviewer_id,exec_dept)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -659,8 +672,8 @@ def allowed_actions(conn, user: dict, task: dict) -> list[str]:
         if task.get("assignee_id") and not task.get("assignee_active", 1):
             out.append("transfer")
         out += ["reassign_reviewer", "amend", "cancel"]
-    if task.get("sign_pending"):
-        out = [a for a in out if a not in ("approve_dept","approve_final")]
+    if task.get("sign_pending") or (task.get("assignee_id") and not task.get("assignee_active",1)):
+        out = [a for a in out if a not in ("approve_dept","approve_final","confirm_progress")]
     return out
 
 
@@ -787,6 +800,26 @@ def reminder_rule(task_or_type: dict) -> dict:
     merged = dict(DEFAULT_REMINDER)
     merged.update({k: v for k, v in rule.items() if v is not None})
     return merged
+
+
+def is_annual(task):
+    rule = reminder_rule(task)
+    return rule.get("annual_followup") is True and rule.get("period") == "monthly"
+
+
+def monthly_confirmed(conn, task, day):
+    if task["stage"] != "working" or not is_annual(task):
+        return False
+    last = conn.execute("""SELECT action,created_at FROM events WHERE task_id=?
+        AND action IN ('report','confirm_progress','reject','transfer','assign','submit_close')
+        AND substr(created_at,1,10)<=? ORDER BY id DESC LIMIT 1""",
+        (task["id"],day.isoformat())).fetchone()
+    if not last or last["action"] != "confirm_progress":
+        return False
+    # A late confirmation of last month's report does not satisfy this month's reporting duty.
+    report = conn.execute("""SELECT created_at,actor_id FROM events WHERE task_id=? AND action='report'
+        AND created_at<=? ORDER BY id DESC LIMIT 1""",(task["id"],last["created_at"])).fetchone()
+    return bool(report and report["actor_id"]==task["assignee_id"] and report["created_at"][:7]==day.isoformat()[:7])
 
 
 def deadline_info(task: dict, today: date | None = None) -> dict:
@@ -941,9 +974,9 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
             t["source_file"] = {"file_id": f["id"], "name": f["name"]}
     assignees = []
     if "assign" in t["allowed_actions"] or "transfer" in t["allowed_actions"]:
-        assignees = dept_members(conn, task["owner_dept_id"])
+        assignees = assignee_candidates(conn, task["owner_dept_id"],task["reviewer_id"])
     from . import signatures
-    t["assignees"] = [m for m in assignees if m["userid"] != task["reviewer_id"]]
+    t["assignees"] = assignees
     t["signers"] = signatures.participants(conn,task_id)
     t["sign_options"] = []
     if {"approve_dept","approve_final"} & set(t["allowed_actions"]):
@@ -1033,6 +1066,30 @@ BUCKET_LABELS = {
 }
 
 
+_HISTORY_FIELDS = ("version", "title", "description", "type_id", "source", "occurred_on",
+                   "due_on", "owner_dept_id", "reviewer_id", "assignee_id", "stage", "closed_at")
+
+
+def snapshot_task(conn, task, now):
+    """Preserve the state immediately before a change, in the same write transaction."""
+    fields = ",".join(_HISTORY_FIELDS)
+    marks = ",".join("?" for _ in _HISTORY_FIELDS)
+    conn.execute(f"INSERT INTO task_history(task_id,changed_at,{fields}) VALUES(?,?,{marks})",
+                 (task["id"],to_iso(now),*(task[k] for k in _HISTORY_FIELDS)))
+
+
+def _as_of_tasks(cutoff):
+    # The first edit after the end of the selected day holds the closing state of that day.
+    fields = ", ".join(f"CASE WHEN h.task_id IS NULL THEN t.{k} ELSE h.{k} END AS {k}"
+                       for k in _HISTORY_FIELDS)
+    return f"""WITH dated_tasks AS (
+        SELECT t.id,t.code,t.created_by,t.created_at,t.source_file_id,{fields}
+        FROM tasks t LEFT JOIN task_history h ON h.task_id=t.id AND h.version=(
+            SELECT MIN(v.version) FROM task_history v
+            WHERE v.task_id=t.id AND substr(v.changed_at,1,10)>{cutoff})
+    ) """
+
+
 def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None,
                dept_id: int | None = None, type_id: int | None = None,
                bucket: str | None = None, as_of: str | date | None = None,
@@ -1080,22 +1137,32 @@ def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None
                 where.append(_bind_named(f"t.owner_dept_id IN ({slots})", scope, named))
         named["as_of"] = as_of_date.isoformat()
     where_sql = " WHERE " + " AND ".join(where)
-    total = conn.execute(f"SELECT COUNT(*) AS c FROM tasks t{where_sql}", named).fetchone()["c"]
+    historical = bool(bucket and bucket != "overdue")
+    prefix = _as_of_tasks(":as_of") if historical else ""
+    source = "dated_tasks" if historical else "tasks"
+    total = conn.execute(prefix + f"SELECT COUNT(*) AS c FROM {source} t{where_sql}", named).fetchone()["c"]
     rows = conn.execute(
-        _TASK_SELECT + where_sql +
+        prefix + _TASK_SELECT.replace("FROM tasks t", f"FROM {source} t") + where_sql +
         " ORDER BY CASE WHEN t.stage IN ('closed', 'cancelled') THEN 1 ELSE 0 END, t.due_on ASC, t.id ASC LIMIT :limit OFFSET :offset",
         {**named, "limit": page_size, "offset": (page - 1) * page_size},
     ).fetchall()
     tasks = [dict(r) for r in rows]
     ids = [t["id"] for t in tasks]
-    helpers = _helpers_map(conn, ids)
-    last_events = _last_events_map(conn, ids)
-    mode_events = _last_meaningful_events_map(conn, ids)
+    past = historical and as_of_date < today
+    helpers = {} if past else _helpers_map(conn, ids)
+    last_events = {} if past else _last_events_map(conn, ids)
+    mode_events = {} if past else _last_meaningful_events_map(conn, ids)
+    if historical:
+        today = as_of_date
     items = [
         decorate_task(t, helpers.get(t["id"], []), last_events.get(t["id"]), user, today,
                       pending_reject_event(mode_events.get(t["id"]), t["stage"]))
         for t in tasks
     ]
+    if past:
+        for item in items:
+            item["allowed_actions"] = []
+            item["my_action"] = primary_action(user,item,[])
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
@@ -1245,49 +1312,61 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
         send(task["reviewer_id"], "task_cancelled", "该事项已作废，无需继续办理。")
 
 
-def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
-                notify: bool = True) -> dict:
-    """战略经营部建单：服务端生成编号并确定审核人，默认进入 pending_assign。"""
-    now = now or now_bj()
-    actor = user_context(conn, actor_id)
-    if not actor:
-        raise AppError(401, "UNAUTHENTICATED", "请先登录")
-    if not actor["can_create"]:
-        raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
-    v = _prepare_new_task(conn, data, actor)
-    with db.tx(conn):
-        return _insert_new_task(conn, actor_id, actor["name"], v, now, notify)
-
-
 MAX_BATCH_TASKS = 50
 
 
+def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
+                notify: bool = True, request_id=None) -> dict:
+    item = {k: v for k, v in data.items() if k != "request_id"}
+    return _dispatch(conn, actor_id, [item], now, notify, request_id or data.get("request_id"), single=True)
+
+
 def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
-                       notify: bool = True) -> dict:
-    """一次会议纪要总体派发：先校验全部条目，再在同一事务内逐条建单（全成或全败）。"""
+                       notify: bool = True, request_id=None) -> dict:
+    return _dispatch(conn, actor_id, items, now, notify, request_id, single=False)
+
+
+def _dispatch(conn, actor_id, items, now, notify, request_id, *, single):
     now = now or now_bj()
-    actor = user_context(conn, actor_id)
-    if not actor:
-        raise AppError(401, "UNAUTHENTICATED", "请先登录")
-    if not actor["can_create"]:
-        raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
-    if not isinstance(items, (list, tuple)) or not items:
-        raise AppError(422, "VALIDATION_ERROR", "请至少保留一条要派发的事项")
-    if len(items) > MAX_BATCH_TASKS:
-        raise AppError(422, "VALIDATION_ERROR", f"单次最多批量派发 {MAX_BATCH_TASKS} 条事项")
-    prepared: list[dict] = []
-    for idx, item in enumerate(items, 1):
-        if not isinstance(item, dict):
-            raise AppError(422, "VALIDATION_ERROR", f"第 {idx} 条：数据格式不正确")
-        try:
-            prepared.append(_prepare_new_task(conn, item, actor))
-        except AppError as exc:
-            raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}")
-    created: list[dict] = []
+    if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id)):
+        raise AppError(422, "VALIDATION_ERROR", "派发批次号不正确")
     with db.tx(conn):
-        for v in prepared:
-            created.append(_insert_new_task(conn, actor_id, actor["name"], v, now, notify))
-    return {"items": created, "count": len(created)}
+        actor = user_context(conn, actor_id)
+        if not actor:
+            raise AppError(401, "UNAUTHENTICATED", "请先登录")
+        if not actor["can_create"]:
+            raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
+        if not isinstance(items, (list, tuple)) or not items:
+            raise AppError(422, "VALIDATION_ERROR", "请至少保留一条要派发的事项")
+        if len(items) > MAX_BATCH_TASKS:
+            raise AppError(422, "VALIDATION_ERROR", f"单次最多批量派发 {MAX_BATCH_TASKS} 条事项")
+        if request_id:
+            digest = hashlib.sha256(json.dumps([single,items],sort_keys=True,default=str).encode()).hexdigest()
+            old = conn.execute("SELECT digest,result_json FROM dispatch_receipts WHERE userid=? AND request_id=?",
+                               (actor_id,request_id)).fetchone()
+            if old:
+                if old["digest"] != digest:
+                    raise AppError(409, "BATCH_CONFLICT", "这个批次已经派发，内容与本次不同，请核对派发记录")
+                return json.loads(old["result_json"])
+        prepared = []
+        for idx, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                raise AppError(422, "VALIDATION_ERROR", f"第 {idx} 条：数据格式不正确")
+            try:
+                prepared.append(_prepare_new_task(conn, item, actor))
+            except AppError as exc:
+                if single:
+                    raise
+                raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}") from exc
+        created = [_insert_new_task(conn, actor_id, actor["name"], v, now, notify) for v in prepared]
+        result = created[0] if single else {"items": created, "count": len(created)}
+        if request_id:
+            conn.execute("INSERT INTO dispatch_receipts(userid,request_id,digest,result_json) VALUES(?,?,?,?)",
+                         (actor_id,request_id,digest,json.dumps(result,ensure_ascii=False)))
+            if not single:
+                from . import drafts
+                drafts.finish_batch(conn,actor_id,request_id,result)
+        return result
 
 
 def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
@@ -1337,7 +1416,26 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
             f"主办部门「{owner['name']}」未设置唯一的部门负责人，无法派发",
         )
 
+    if not assignee_candidates(conn, owner_dept_id, reviewer["userid"]):
+        raise AppError(422, "NO_ASSIGNEE", f"主办部门「{owner['name']}」暂无可指定经办人，请先补充人员或更换部门")
+    unresolved = data.get("unmatched_helpers") or []
+    if not isinstance(unresolved,list) or len(unresolved)>50 or any(
+            not isinstance(n,str) or not n.strip() or len(n)>120 for n in unresolved):
+        raise AppError(422, "VALIDATION_ERROR", "请核对协办部门名称")
+    if source_file_id:
+        from . import minutes
+        unresolved = list(dict.fromkeys(unresolved + minutes.unmatched_helpers(conn,description)))
+    helper_note = ""
+    if unresolved:
+        decision = data.get("helper_decision")
+        if decision != ("selected" if helper_ids else "skip"):
+            raise AppError(422, "HELPER_UNRESOLVED", "请核对未匹配的协办部门，选择知会部门或明确无需知会")
+        selected = [conn.execute("SELECT name FROM departments WHERE dept_id=?", (hid,)).fetchone()["name"]
+                    for hid in helper_ids]
+        helper_note = "。原文协办待匹配（" + "、".join(unresolved) + "），人工核对后" + (
+            "知会" + "、".join(selected) if selected else "本条无需知会")
     return {
+        "helper_note": helper_note,
         "title": title, "description": description, "source": source,
         "occurred_on": occurred_on, "due_on": due_on, "type_id": type_id,
         "source_file_id": source_file_id, "owner_dept_id": owner_dept_id,
@@ -1362,6 +1460,7 @@ def _insert_new_task(conn, actor_id: str, actor_name: str, v: dict, now: datetim
     for hid in v["helper_ids"]:
         conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
     ev_note = f"建单并派发至{v['owner_name']}，审核人：{v['reviewer']['name']}"
+    ev_note += v["helper_note"]
     event_id = _insert_event(conn, task_id, "create", actor_id, ev_note, None, "pending_assign", now)
     if notify:
         _notify_for_event(conn, task_id, event_id, "create", actor_name, now)
@@ -1570,6 +1669,9 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             old_name = task.get("assignee_name") or task["assignee_id"]
             updates["assignee_id"] = assignee_id
             ev_note = f"由 {old_name} 转交至 {target['name']}"
+            if stage != "working":
+                new_stage = "working"
+                ev_note += "，原审核终止，接收人须重新提交并审核"
             new_assignee_name = target["name"]
         elif action == "reassign_reviewer":
             if not reviewer_id or not isinstance(reviewer_id, str):
@@ -1587,12 +1689,12 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 new_title = _clean_text(payload.get("title"), "事项标题", max_len=120)
                 if new_title != task["title"]:
                     updates["title"] = new_title
-                    changes.append("标题")
+                    changes.append(f"标题由「{task['title']}」改为「{new_title}」")
             if "description" in payload:
                 new_desc = _clean_text(payload.get("description"), "事项描述", required=False, max_len=2000)
                 if new_desc != (task["description"] or ""):
                     updates["description"] = new_desc
-                    changes.append("描述")
+                    changes.append(f"描述由「{task['description'] or ''}」改为「{new_desc}」")
             if "source" in payload:
                 new_source = _clean_text(payload.get("source"), "事项来源/依据", max_len=200)
                 if new_source != (task["source"] or ""):
@@ -1664,7 +1766,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                                         (requested_assignee, owner_dept_id)).fetchone():
                         raise AppError(422, "VALIDATION_ERROR", "经办人须为主办部门在职成员")
                     updates["assignee_id"] = requested_assignee
-                    changes.append(f"经办人改为{target['name']}")
+                    changes.append(f"经办人由{task['assignee_name']}改为{target['name']}")
                     assignee_changed = True
                 elif owner_changed and not current_in_dept:
                     raise AppError(422, "VALIDATION_ERROR",
@@ -1718,12 +1820,43 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         if next_worker and updates.get("reviewer_id",task["reviewer_id"]) == next_worker and (
                 "assignee_id" in updates or "reviewer_id" in updates):
             raise AppError(422,"SELF_REVIEW","经办人不能同时担任部门审核人")
-        if action in ("amend","reassign_reviewer","transfer") and signatures.participants(conn,task_id):
+        if action in ("amend","reassign_reviewer") and signatures.participants(conn,task_id):
             if helper_ids_update is not None or any(k in updates for k in ("reviewer_id","owner_dept_id","assignee_id","title","description")):
                 raise AppError(409,"SIGN_ACTIVE","签批期间请先退回或撤回签批，再调整事项或责任人")
-        if task["type_name"] == "年度专项" and (stage != new_stage or action == "transfer"):
-            conn.execute("""UPDATE notifications SET status='cancelled',last_error='stage_changed'
+        if action == "amend" and stage not in ("working","pending_assign") and (
+                set(updates) - {"due_on"} or helper_ids_update is not None):
+            raise AppError(409, "STAGE_CONFLICT", "审核期间仅可调整截止日期，其他变更请先退回并重新提报")
+        if action in ("approve_final","approve_dept"):
+            # Protect in-flight legacy reviews changed before the review lock was introduced.
+            submission = conn.execute("""SELECT id,actor_id FROM events WHERE task_id=? AND action='submit_close'
+                ORDER BY id DESC LIMIT 1""",(task_id,)).fetchone()
+            if submission:
+                amendments = conn.execute("""SELECT action,note FROM events WHERE task_id=? AND id>?
+                    AND action IN ('amend','transfer')""",(task_id,submission["id"])).fetchall()
+                if submission["actor_id"] != task["assignee_id"] or any(
+                        r["action"]=="transfer" or not r["note"].startswith("更正：截止日期由 ") or
+                        "、" in r["note"].split("。",1)[0] for r in amendments):
+                    raise AppError(409,"REVIEW_CHANGED","提交后事项或责任人已发生变更，请先退回并重新提交证明")
+        if action in ("approve_final","approve_dept","confirm_progress") and not task["assignee_active"]:
+            raise AppError(409, "STAGE_CONFLICT", "经办人已离岗，请先转交并重新提报")
+        if {"owner_dept_id","reviewer_id","assignee_id"} & updates.keys():
+            members = assignee_candidates(conn, updates.get("owner_dept_id",task["owner_dept_id"]),
+                                           updates.get("reviewer_id",task["reviewer_id"]))
+            if not members and new_stage == "pending_assign":
+                raise AppError(422, "NO_ASSIGNEE", "主办部门暂无可指定经办人")
+            if "assignee_id" in updates and not any(m["userid"] == next_worker for m in members):
+                raise AppError(422, "INVALID_ASSIGNEE", "所选成员不能办理该事项")
+        if new_stage not in TERMINAL_STAGES and (stage != new_stage or
+                {"assignee_id","owner_dept_id","reviewer_id","type_id"} & updates.keys()):
+            conn.execute("""UPDATE notifications SET status='cancelled',last_error='stage_changed',
+                dedup_key=dedup_key || ':cancelled:' || id
                 WHERE task_id=? AND kind='remind_regular' AND status IN ('pending','failed')""",(task_id,))
+        if action == "reject" and is_annual(task):
+            # A returned report starts a new round even within the same monthly reminder slot.
+            conn.execute("""UPDATE notifications SET dedup_key=dedup_key || ':returned:' || id
+                WHERE task_id=? AND kind='remind_regular' AND status='sent'
+                AND dedup_key LIKE ? AND dedup_key NOT LIKE '%:returned:%'""",
+                (task_id, f"rem:{task_id}:monthly:{now:%Y-%m}:%"))
         if stage != new_stage:
             signatures.clear(conn,task_id)
         new_version = task["version"] + 1
@@ -1733,6 +1866,12 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             set_parts.append(f"{k} = ?")
             vals.append(v)
         vals.append(task_id)
+        snapshot_task(conn, task, now)
+        if "assignee_id" in updates or new_stage in TERMINAL_STAGES or action == "submit_close":
+            conn.execute("DELETE FROM editor_drafts WHERE draft_key IN (?,?)",
+                         (f"fill-{task_id}-close",f"fill-{task_id}-progress"))
+        elif action == "report":
+            conn.execute("DELETE FROM editor_drafts WHERE draft_key=?", (f"fill-{task_id}-progress",))
         conn.execute(f"UPDATE tasks SET {', '.join(set_parts)} WHERE id = ?", vals)
 
         if "reviewer_id" in updates:
@@ -1893,8 +2032,12 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
         for t in tasks
     ]
     todo_all, related_all, closed_all = [], [], []
-    for d in decorated:
-        if d["stage"] in TERMINAL_STAGES:
+    for task,d in zip(tasks,decorated):
+        d["month_done"] = d["assignee_id"] == user["userid"] and monthly_confirmed(conn,task,today)
+        if d["month_done"]:
+            d["my_action"] = primary_action(user,task,[])
+            related_all.append(d)
+        elif d["stage"] in TERMINAL_STAGES:
             closed_all.append(d)
         elif any(a in d["allowed_actions"] for a in
                  ("assign", "report", "submit_close", "confirm_progress", "approve_dept", "approve_final","sign")):
@@ -2070,7 +2213,7 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
         as_of_date = today_bj()
 
     where = ["t.stage != 'cancelled'", "t.occurred_on <= ?"]
-    params: list = [as_of_date.isoformat(), as_of_date.isoformat()]
+    params: list = [as_of_date.isoformat()] * 3
     if dept_id:
         where.append("t.owner_dept_id = ?")
         params.append(int(dept_id))
@@ -2084,11 +2227,11 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
         else:
             where.append("1=0")
     rows = conn.execute(
-        """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
+        _as_of_tasks("?") + """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
                   d.name AS dept_name, d.sort AS dept_sort, tt.name AS type_name,
                   (SELECT MAX(e.created_at) FROM events e
                    WHERE e.task_id = t.id AND e.action = 'submit_close' AND substr(e.created_at, 1, 10) <= ?) AS last_submit_close_at
-           FROM tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
+           FROM dated_tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
            JOIN task_types tt ON tt.id = t.type_id
            WHERE """ + " AND ".join(where),
         params,
@@ -2209,6 +2352,10 @@ def validate_reminder(raw) -> dict:
         raise AppError(422, "VALIDATION_ERROR", "逾期提醒间隔 overdue_every_days 必须为整数")
     if not 1 <= overdue_every <= 90:
         raise AppError(422, "VALIDATION_ERROR", "逾期提醒间隔 overdue_every_days 取值范围为 1-90")
+    if "annual_followup" in raw:
+        if not isinstance(raw["annual_followup"], bool):
+            raise AppError(422, "VALIDATION_ERROR","年度催报设置必须为开关")
+        out["annual_followup"] = raw["annual_followup"]
     out["lead_days"] = lead_days
     out["overdue_every_days"] = overdue_every
     return out
@@ -2226,6 +2373,8 @@ def reminder_text(rule: dict) -> str:
         base = "未配置"
     lead = int(rule.get("lead_days", 3) or 0)
     overdue_every = int(rule.get("overdue_every_days", 1) or 1)
+    if rule.get("period") == "monthly" and rule.get("annual_followup"):
+        base += " · 年度催报，确认后当月停催"
     return f"{base} · 提前 {lead} 天预警 · 逾期每 {overdue_every} 天提醒"
 
 
@@ -2289,6 +2438,8 @@ def update_task_type(conn, actor_id: str, type_id: int, data: dict) -> dict:
         rule_json = row["reminder_json"]
         if "reminder_json" in data and data["reminder_json"] is not None:
             rule = validate_reminder(data["reminder_json"])
+            if "annual_followup" not in rule and reminder_rule(dict(row)).get("annual_followup"):
+                rule["annual_followup"] = True
             rule_json = json.dumps(rule, ensure_ascii=False)
         active = row["active"]
         if "active" in data and data["active"] is not None:

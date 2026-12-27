@@ -162,7 +162,8 @@ def test_close_cancels_pending_reminders(conn):
                           now=dt(2026, 11, 12, 10, 0))
 
     notes = _notes(conn, tid)
-    assert all(n["status"] == "cancelled" and n["last_error"] == "task_closed" for n in notes)
+    assert all(n["status"] == "cancelled" and n["last_error"] ==
+               ("stage_changed" if n["kind"] == "remind_regular" else "task_closed") for n in notes)
 
     # 已销号事项不再生成任何提醒
     assert jobs.generate_reminders(conn, now=dt(2026, 11, 25, 10, 0))["planned"] == 0

@@ -727,7 +727,7 @@ def test_amend_assignee_and_owner_change_together(conn):
     row = workflow.get_task_row_or_404(conn, tid)
     assert row["assignee_id"] == "chenjie" and row["stage"] == "working"
     ev = workflow.list_events(conn, tid)[-1]
-    assert "经办人改为陈杰" in ev["note"]
+    assert "经办人由王芳改为陈杰" in ev["note"]
     amended = notes(conn, tid, "task_amended")
     paths = {(n["recipient_id"], path_of(n["link"])) for n in amended}
     assert paths == {
@@ -765,7 +765,7 @@ def test_amend_assignee_and_owner_change_together(conn):
     row = workflow.get_task_row_or_404(conn, tid)
     assert (row["owner_dept_id"], row["assignee_id"], row["reviewer_id"]) == (12, "sunhao", "zhaomin")
     ev = workflow.list_events(conn, tid)[-1]
-    assert "主办部门" in ev["note"] and "经办人改为孙浩" in ev["note"] and "审核人改为赵敏" in ev["note"]
+    assert "主办部门" in ev["note"] and "经办人由陈杰改为孙浩" in ev["note"] and "审核人改为赵敏" in ev["note"]
     amended = notes(conn, tid, "task_amended")
     latest_paths = {(n["recipient_id"], path_of(n["link"])) for n in amended[-4:]}
     assert ("sunhao", f"/tasks/{tid}/fill?mode=progress") in latest_paths
@@ -903,17 +903,17 @@ def test_transfer_only_when_assignee_inactive(conn):
     ev = workflow.list_events(conn, tid)[-1]
     assert ev["action"] == "transfer" and "由 王芳 转交至 陈杰" in ev["note"]
 
-    # 审核阶段转交：阶段不变，通知落到详情页（填写页仅推进中可进）
+    # 审核期间转交后必须重新提报，不沿用原审批。
     conn.execute("UPDATE users SET active = 1 WHERE userid = 'wangfang'")
     tid2 = build_task(conn, "dept_review")
     conn.execute("UPDATE users SET active = 0 WHERE userid = 'wangfang'")
     step(conn, tid2, "zhangwei", "transfer", dt(2026, 11, 17, 9, 0), notify=True, assignee_id="chenjie")
     row2 = workflow.get_task_row_or_404(conn, tid2)
-    assert row2["stage"] == "dept_review" and row2["assignee_id"] == "chenjie"
+    assert row2["stage"] == "working" and row2["assignee_id"] == "chenjie"
     assigned2 = notes(conn, tid2, "assigned")[-1]
-    assert path_of(assigned2["link"]) == f"/tasks/{tid2}"
+    assert path_of(assigned2["link"]).startswith(f"/tasks/{tid2}/fill")
     d = detail_of(conn, tid2, "chenjie")
-    assert d["stage"] == "dept_review" and d["assignee_id"] == "chenjie"
+    assert d["stage"] == "working" and d["assignee_id"] == "chenjie"
 
     # 待指派（无经办人）不具备转交条件
     tid3 = build_task(conn, "pending_assign")
@@ -1143,12 +1143,13 @@ def test_api_end_to_end_and_permissions(client, conn):
     logout(client)
 
     login(client, "zhangwei")
-    # 更正（含经办人）在复核阶段仍可用且不改阶段
+    # 复核期间拒绝替换事项与经办人，纯改期仍可操作
     r = client.patch(f"/api/v1/tasks/{tid}", json={
         "version": 6, "title": "复核前更正标题", "assignee_id": "chenjie", "note": "调整经办人"})
-    assert r.status_code == 200, r.text
-    assert r.json()["stage"] == "final_review" and r.json()["version"] == 7
-    assert workflow.get_task_row_or_404(conn, tid)["assignee_id"] == "chenjie"
+    assert r.status_code == 409 and r.json()["code"] == "STAGE_CONFLICT"
+    assert workflow.get_task_row_or_404(conn,tid)["assignee_id"] == "wangfang"
+    r = client.patch(f"/api/v1/tasks/{tid}",json={"version":6,"due_on":"2027-03-20","note":"补充验收周期"})
+    assert r.status_code == 200 and r.json()["stage"] == "final_review" and r.json()["version"] == 7
     r = client.post(f"/api/v1/tasks/{tid}/actions", json={"action": "approve_final", "version": 7, "note": "销号"})
     assert r.status_code == 200 and r.json()["stage"] == "closed" and r.json()["closed_at"]
     # 终态后任何动作被拒

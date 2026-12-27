@@ -20,6 +20,7 @@
       </div>
       {% endif %}
 
+      <div class="form-hint" id="draftStatus" role="status"></div>
       <div class="inline-error" id="fillError" hidden role="alert"></div>
 
       {% if mode == 'progress' %}
@@ -120,7 +121,19 @@
   var noteEl = document.getElementById('note');
   var submitBtn = document.getElementById('submitBtn');
   var busy = false;
-  var uploaded = [];
+  const saved = {{ draft|tojson }};
+  const userId = {{ user.userid|tojson }};
+  var uploaded = saved.uploaded || [];
+  const draftStatus = document.getElementById('draftStatus');
+  let due = {{ task.due_on|tojson }};
+  const draft = DB.draft('fill-'+taskId+'-'+mode,userId,saved,
+      () => ({note:noteEl.value,uploaded:uploaded.slice(),version,due}),draftStatus);
+  if (saved.revision) {
+    noteEl.value = saved.note || '';
+    draftStatus.textContent = '已恢复你上次保存的草稿' + (saved.version !== version ?
+      '。事项有更新，当前截止日为 ' + due + '，请核对后提交。' : '。');
+  }
+  noteEl.addEventListener('input',draft.edit);
   var uploading = false;
   var attachmentStatus = document.getElementById('attachmentStatus');
   var counter = document.createElement('small');
@@ -130,7 +143,7 @@
   count();
   noteEl.addEventListener('input', count);
   function warnLoss(e) {
-    if (busy || !(noteEl.value.trim() || uploaded.length || uploading)) return;
+    if (busy || !(draft.unsaved() || uploading)) return;
     e.preventDefault();
     e.returnValue = '';
   }
@@ -183,6 +196,7 @@
           var res = await DB.form('POST', '/api/v1/files', fd);
           uploaded.push({ file_id: res.file_id, name: res.name, size: res.size });
           renderProofs();
+          draft.edit();
         } catch (e) {
           DB.showError(errEl, '「' + f.name + '」上传失败：' + (e.message || '请重试'));
         }
@@ -203,6 +217,7 @@
       if (!btn) return;
       var idx = Number(btn.getAttribute('data-remove'));
       uploaded.splice(idx, 1);
+      draft.edit();
       renderProofs();
     });
   }
@@ -227,15 +242,33 @@
     if (picker) picker.disabled = true;
     DB.setBusy(submitBtn, true, '正在提交…');
     try {
+      await draft.flush();
       await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', payload);
+      draft.stop();
       var msg = mode === 'close' ? ('闭环申请已提交，待 ' + reviewerName + ' 审核') : ('进度已提交，待 ' + reviewerName + ' 确认');
       DB.go('/tasks/' + taskId, msg);
     } catch (e) {
       busy = false;
       if (picker) picker.disabled = false;
       DB.setBusy(submitBtn, false);
-      var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
-      DB.showError(errEl, (e.message || '提交失败') + extra);
+      if (['VERSION_CONFLICT','STAGE_CONFLICT','FORBIDDEN'].includes(e.code)) {
+        try {
+          const latest = await DB.api('GET','/api/v1/tasks/'+taskId);
+          if (latest.assignee_id === userId && latest.stage === 'working' && latest.allowed_actions.includes(payload.action)) {
+            // A fresh page renders the complete revised task, including the new deadline.
+            // All uploaded proof IDs and the note have already been saved for this user.
+            if (e.code === 'VERSION_CONFLICT') {
+              location.reload();
+              return;
+            }
+          }
+        } catch (_) {}
+        submitBtn.disabled = true;
+        if (picker) picker.disabled = true;
+        DB.showError(errEl,'事项已变更或你已无办理权限，请返回详情核对。未重复提交。');
+        return;
+      }
+      DB.showError(errEl,e.message || '提交失败，请重试');
     }
   });
 

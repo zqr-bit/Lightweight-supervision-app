@@ -149,7 +149,8 @@ def test_amend_and_cancel(conn):
 def test_cancel_excluded_from_stats(conn):
     t = _pending(conn, due_on="2026-11-20")
     workflow.apply_action(conn, t["id"], "zhangwei", action="cancel", version=1,
-                          note="误建", notify=False)
+                          note="误建", notify=False, now=dt(2026,11,23))
+    assert workflow.compute_stats(conn,as_of="2026-11-22")["totals"]["tasks"] == 1
     stats = workflow.compute_stats(conn, as_of="2026-11-30")
     assert stats["totals"]["tasks"] == 0
     assert stats["totals"]["expired"] == 0

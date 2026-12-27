@@ -57,6 +57,61 @@
     return DB.request(method, url, { form: formData });
   };
 
+  DB.newId = function () {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('');
+  };
+
+  // One ordered queue per editor. Reject stale writes from a second window.
+  DB.draft = function (key, userid, initial, snapshot, status) {
+    const url = '/api/v1/drafts/' + key;
+    let revision = initial.revision || null, timer, dirty = false, stopped = false;
+    let chain = Promise.resolve(), pending;
+    function message(text) { status.textContent = text; }
+    function flush() {
+      clearTimeout(timer);
+      chain = chain.catch(() => {}).then(async () => {
+        while (!stopped && (dirty || pending)) {
+          if (!pending) {
+            dirty = false;
+            pending = {userid,previous:revision,body:{...snapshot(),revision:DB.newId()}};
+          }
+          try {
+            await DB.api('POST',url,pending);
+            revision = pending.body.revision;
+            pending = null;
+            message('草稿已保存 · 保留 7 天');
+          } catch(e) {
+            message('草稿未保存 · ' + (e.message || '请重试'));
+            if (e.status >= 400 && e.status < 500) { pending = null; dirty = true; }
+            throw e;
+          }
+        }
+      });
+      return chain;
+    }
+    function edit() {
+      if (stopped) return;
+      dirty = true;
+      message('正在保存…');
+      clearTimeout(timer);
+      timer = setTimeout(() => flush().catch(() => {}),300);
+    }
+    function saveOnExit() {
+      if (!stopped && dirty && !pending) {
+        clearTimeout(timer);
+        const body = JSON.stringify({userid,previous:revision,body:{...snapshot(),revision:DB.newId()}});
+        fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:true}).catch(()=>{});
+      }
+    }
+    window.addEventListener('pagehide',saveOnExit);
+    window.addEventListener('pageshow',e => { if (e.persisted) location.reload(); });
+    document.addEventListener('visibilitychange',() => {
+      if (document.hidden && dirty) flush().catch(()=>{});
+    });
+    return {edit,flush,unsaved:()=>!!(dirty || pending),stop:()=>{stopped=true;clearTimeout(timer);},
+      committed:id=>{revision=id+'-done';pending=null;dirty=false;clearTimeout(timer);}};
+  };
+
   DB.setBusy = function (btn, busy, busyText) {
     if (!btn) return;
     if (busy) {

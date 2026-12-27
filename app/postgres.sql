@@ -166,3 +166,22 @@ CREATE INDEX IF NOT EXISTS idx_signer_pending ON task_signers(userid,approved);
 CREATE TABLE IF NOT EXISTS reviewer_holds (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS dispatch_receipts (
+    userid TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, result_json TEXT NOT NULL,
+    PRIMARY KEY(userid, request_id)
+);
+CREATE TABLE IF NOT EXISTS editor_drafts (
+    userid TEXT NOT NULL, draft_key TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(userid, draft_key)
+);
+-- The previous state is valid until changed_at. Keep historical ownership even after transfers.
+CREATE TABLE IF NOT EXISTS task_history (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL, changed_at TEXT NOT NULL,
+    title TEXT NOT NULL, description TEXT, type_id INTEGER NOT NULL, source TEXT,
+    occurred_on TEXT NOT NULL, due_on TEXT NOT NULL, owner_dept_id INTEGER NOT NULL,
+    reviewer_id TEXT NOT NULL, assignee_id TEXT, stage TEXT NOT NULL, closed_at TEXT,
+    PRIMARY KEY(task_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_task_history_time ON task_history(task_id, changed_at);

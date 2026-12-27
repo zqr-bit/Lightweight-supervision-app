@@ -31,6 +31,11 @@
     <span>每月几日（1-28）</span>
     <input class="input" type="number" name="day" min="1" max="28" value="{{ r.day if r.day else 1 }}">
   </label>
+  <label class="field period-field" data-period="monthly">
+    <span>年度任务催报</span>
+    <span><input type="checkbox" name="annual_followup"{{ ' checked' if r.annual_followup }}>
+      3 天后再次提醒，本月报告确认后停催</span>
+  </label>
   <label class="field period-field" data-period="interval">
     <span>间隔天数（1-365）</span>
     <input class="input" type="number" name="every_days" min="1" max="365" value="{{ r.every_days if r.every_days else 7 }}">
@@ -110,7 +115,7 @@
 <section class="panel">
   <div class="panel-head">
     <h2 class="panel-title">转交清单</h2>
-    <span class="panel-hint">人员调岗、停用或审核职责冲突的未办结事项 · 共 {{ transfers|length }} 项</span>
+    <span class="panel-hint">缺少经办人、人员调岗、停用或审核职责冲突的未办结事项 · 共 {{ transfers|length }} 项</span>
   </div>
   <div class="panel-body">
     {% if transfers %}
@@ -121,6 +126,7 @@
           <a class="cell-title" href="/tasks/{{ t.id }}">{{ t.title }}</a>
           <div class="cell-sub">{{ t.code }} · {{ t.owner_dept_name }} · 截止 {{ t.due_on }}（{{ t.deadline_text }}）· 原经办人 {{ t.assignee_name or '未指定' }}</div>
           <div class="transfer-tags">
+            {% if t.no_candidates %}<a class="tag tag-warn" href="/tasks/{{ t.id }}#amendBox">暂无可指定经办人 · 补充人员或调整主办部门</a>{% endif %}
             {% if t.assignee_inactive %}<span class="tag tag-warn">{{ "经办人已停用" if t.assignee_disabled else "经办人已调岗" }}</span>{% endif %}
             {% if t.reviewer_inactive %}<span class="tag tag-warn">{{ "部门负责人已停用" if t.reviewer_disabled else "审核人待交接" }}</span>{% endif %}
           </div>
@@ -298,6 +304,7 @@
     var period = form.querySelector('[name="period"]').value;
     var rule = {
       period: period,
+      annual_followup: form.querySelector('[name="annual_followup"]').checked,
       time: form.querySelector('[name="time"]').value || '09:00',
       lead_days: Number(form.querySelector('[name="lead_days"]').value),
       overdue_every_days: Number(form.querySelector('[name="overdue_every_days"]').value)

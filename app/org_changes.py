@@ -45,11 +45,17 @@ def reconcile(conn, previous, now):
         signs = signatures.participants(conn,tid)
         stale = any((x["userid"],x["dept_id"]) not in leads or x["userid"] in next_cc
                     or exec_dept in new.get(x["userid"],set()) for x in signs)
-        if not (invalid or change or lost or stale or prev_cc != next_cc):
+        missing = (task["stage"] == "pending_assign"
+                   and any(dep in deps and uid != rev for uid,deps in old.items())
+                   and not wf.assignee_candidates(conn, dep, target["userid"] if change else rev))
+        if not (invalid or change or lost or stale or missing or prev_cc != next_cc):
             continue
         conn.execute("""INSERT INTO users (userid,name,position,active) VALUES (?,'通讯录同步','系统',0)
             ON CONFLICT DO NOTHING""",(SYSTEM,))
+        wf.snapshot_task(conn, task, now)
         flags = []
+        if missing:
+            flags.append("暂无可指定经办人，请补充人员或更换主办部门")
         if invalid:
             flags.append("经办人调岗或停用，待管理员转交")
         if change:
@@ -70,6 +76,9 @@ def reconcile(conn, previous, now):
         stage = task["stage"]
         rollback = bool(signs and (stale or change or lost or invalid))
         new_stage = "working" if rollback else stage
+        if rollback or change or lost or missing or invalid:
+            conn.execute("""UPDATE notifications SET status='cancelled',last_error='directory_changed'
+                WHERE task_id=? AND kind='remind_regular' AND status IN ('pending','failed')""",(tid,))
         if rollback:
             signatures.clear(conn,tid)
             flags.append("签批人员或责任人变动，请核对后重新提报")
@@ -79,7 +88,7 @@ def reconcile(conn, previous, now):
         eid = wf._insert_event(conn,tid,action,SYSTEM,text,stage,new_stage,now)
         wf.notify_helpers(conn,tid,next_cc-prev_cc,eid,now)
         current = wf.get_task_row_or_404(conn,tid)
-        recipients = set(wf.list_active_admins(conn)) if invalid or lost else set()
+        recipients = set(wf.list_active_admins(conn)) if invalid or lost or missing else set()
         if change:
             recipients.add(target["userid"])
         if rollback and current["assignee_active"]:
