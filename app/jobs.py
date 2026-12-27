@@ -122,6 +122,28 @@ def _reminder_content(task: dict, line: str, link: str) -> str:
     return workflow._msg(task, line, link)
 
 
+def _confirmation_covered(conn, task, slot, now):
+    """Coalesce a progress review request with its current reminder, not the next slot."""
+    if task["stage"] != "progress_review" or not slot:
+        return False
+    if workflow.is_annual(task) and now >= slot + timedelta(days=3):
+        slot += timedelta(days=3)
+    # The morning delivery and scheduled scan can arrive in either order on the same day.
+    slot = slot.replace(hour=0,minute=0,second=0,microsecond=0)
+    report = conn.execute("SELECT MAX(id) AS eid FROM events WHERE task_id=? AND action='report'",
+                          (task["id"],)).fetchone()
+    if not report["eid"]:
+        return False
+    # Include the event in the key so a rejected and resubmitted report starts a new round.
+    notice = conn.execute("""SELECT n.id FROM notifications n JOIN events e ON e.task_id=n.task_id
+        AND n.dedup_key='evt:' || e.id || ':' || n.kind || ':' || n.recipient_id
+        WHERE n.task_id=? AND n.recipient_id=? AND e.id>=?
+        AND n.kind IN ('progress_todo','reviewer_reassigned')
+        AND (n.status IN ('pending','failed') OR (n.status='sent' AND COALESCE(n.sent_at,n.created_at)>=?))
+        LIMIT 1""",(task["id"],task["reviewer_id"],report["eid"],to_iso(slot))).fetchone()
+    return bool(notice)
+
+
 def generate_reminders(conn, now: datetime | None = None) -> dict:
     """扫描未销号事项，按类型规则生成待发提醒（INSERT OR IGNORE 去重）。返回新增条数。"""
     now = now or now_bj()
@@ -159,6 +181,8 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
             # 1) 周期提醒（按类型规则）
             slot = _latest_slot(rule, created_dt, now)
             annual = workflow.is_annual(task)
+            if _confirmation_covered(conn,task,slot,now):
+                slot = None
             if task["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
                 slot = None
             if annual and (now.date() > date.fromisoformat(task["due_on"]) or
@@ -264,7 +288,7 @@ def _current_reminder(conn, n, task, now):
         return True
     rule = workflow.reminder_rule(task)
     slot = _latest_slot(rule, parse_iso(task["created_at"]), now)
-    if not slot:
+    if not slot or _confirmation_covered(conn,task,slot,now):
         return False
     if workflow.is_annual(task) and (now.date() > date.fromisoformat(task["due_on"])
             or slot.strftime("%Y-%m") != now.strftime("%Y-%m")):

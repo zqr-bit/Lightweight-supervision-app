@@ -144,7 +144,7 @@ def test_draft_proof_survives_due_date_conflict(conn,client):
     assert client.post(url,json=payload).json()["code"] == "VERSION_CONFLICT"
     assert client.get(f"/tasks/{tid}/fill?mode=close").context["draft"] == data
     assert not drafts.load(conn,"chenjie",key)
-    assert client.post(url,json=dict(payload,version=3)).status_code == 200
+    assert client.post(url,json=dict(payload,version=3,draft_revision=data["revision"])).status_code == 200
     assert not drafts.load(conn,WORKER,key)
     assert conn.execute("SELECT COUNT(*) AS n FROM event_files").fetchone()["n"] == 1
 

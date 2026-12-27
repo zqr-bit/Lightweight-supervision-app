@@ -33,3 +33,22 @@ ORDER BY t.id, e.id;
 ## 复测
 
 在开发环境运行 `python -m pytest -q tests/test_review_regressions.py` 可回放独立审查中的关键反例。测试环境会使用模拟组织和消息，不会验证真实企业微信的身份、收件人或送达结果。
+
+## 由 9a8af2f 升级
+
+启动时另建 `task_rounds` 和 `proof_rounds` 两张表。系统根据存量转交事件、可识别的更正记录及变更前快照，标记实质变更的分界。若旧证明无法确定属于哪次办理，已发生实质变更的单据需要重新上传。未发生变更的旧单继续正常办理。历史更正只记录了自由文本时，需对照原单复查。升级不改写已销号的结果。
+
+下面的只读查询统计曾经转交或更正、又有历史申请的单据数量。结果用于安排核查，不能直接作为误销号的统计。它只读取编号及事件关系，不读取个人姓名、草稿正文或附件内容。
+
+```sql
+SELECT t.stage, COUNT(*) AS affected_tasks
+FROM tasks t
+WHERE EXISTS (
+    SELECT 1 FROM task_rounds r
+    JOIN events e ON e.task_id=r.task_id AND e.action='submit_close' AND e.id<r.event_id
+    WHERE r.task_id=t.id
+)
+GROUP BY t.stage;
+```
+
+在隔离环境运行 `python -m pytest -q tests/test_second_review.py` 检查换项、跨窗口、协办补录、历史统计与确认通知。消息测试模拟入队与发送，不代表企业微信终端实际收件。

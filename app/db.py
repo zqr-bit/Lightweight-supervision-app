@@ -18,13 +18,13 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config
+from . import config, rounds
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
 
 _TABLES_IN_DROP_ORDER = [
-    "dispatch_receipts", "editor_drafts", "task_history",
+    "proof_rounds", "task_rounds", "dispatch_receipts", "editor_drafts", "task_history",
     "reviewer_holds", "task_signers", "notifications", "event_files", "events", "task_helpers", "tasks",
     "files", "task_types", "app_settings", "roles", "memberships", "users", "departments",
 ]
@@ -259,12 +259,14 @@ def init_db() -> None:
                         conn.execute("INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, 1)",
                                      (name, json.dumps(rule, ensure_ascii=False)))
                 _upgrade_annual_policy(conn)
+                rounds.upgrade(conn)
             return
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA journal_mode = WAL")
         migrate_db(conn)
         with tx(conn):
             _upgrade_annual_policy(conn)
+            rounds.upgrade(conn)
     finally:
         conn.close()
 

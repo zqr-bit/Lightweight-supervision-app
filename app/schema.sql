@@ -178,3 +178,17 @@ CREATE TABLE IF NOT EXISTS task_history (
     PRIMARY KEY(task_id, version)
 );
 CREATE INDEX IF NOT EXISTS idx_task_history_time ON task_history(task_id, changed_at);
+
+-- A substantive change starts a new assignment. Event IDs distinguish same-second edits.
+CREATE TABLE IF NOT EXISTS task_rounds (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    changed_at TEXT NOT NULL,
+    old_title TEXT NOT NULL,
+    change_note TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_rounds ON task_rounds(task_id,event_id);
+CREATE TABLE IF NOT EXISTS proof_rounds (
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL REFERENCES task_rounds(event_id) ON DELETE CASCADE
+);

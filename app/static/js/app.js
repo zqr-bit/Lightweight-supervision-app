@@ -42,6 +42,7 @@
       var e = (data && typeof data === 'object') ? data : {};
       throw {
         status: resp.status,
+        itemIndex:e.item_index, field:e.field, unmatched:e.unmatched_helpers,
         code: e.code || 'HTTP_ERROR',
         message: e.message || ('请求失败（' + resp.status + '）')
       };
@@ -62,7 +63,7 @@
   };
 
   // One ordered queue per editor. Reject stale writes from a second window.
-  DB.draft = function (key, userid, initial, snapshot, status) {
+  DB.draft = function (key, userid, initial, snapshot, status, onConflict) {
     const url = '/api/v1/drafts/' + key;
     let revision = initial.revision || null, timer, dirty = false, stopped = false;
     let chain = Promise.resolve(), pending;
@@ -73,7 +74,7 @@
         while (!stopped && (dirty || pending)) {
           if (!pending) {
             dirty = false;
-            pending = {userid,previous:revision,body:{...snapshot(),revision:DB.newId()}};
+            pending = JSON.parse(JSON.stringify({userid,previous:revision,body:{...snapshot(),revision:DB.newId()}}));
           }
           try {
             await DB.api('POST',url,pending);
@@ -83,6 +84,9 @@
           } catch(e) {
             message('草稿未保存 · ' + (e.message || '请重试'));
             if (e.status >= 400 && e.status < 500) { pending = null; dirty = true; }
+            if (onConflict && ['DRAFT_CONFLICT','PROOF_CHANGED','WORK_CHANGED','ACCOUNT_CHANGED'].includes(e.code)) {
+              onConflict(e);
+            }
             throw e;
           }
         }
@@ -108,7 +112,7 @@
     document.addEventListener('visibilitychange',() => {
       if (document.hidden && dirty) flush().catch(()=>{});
     });
-    return {edit,flush,unsaved:()=>!!(dirty || pending),stop:()=>{stopped=true;clearTimeout(timer);},
+    return {edit,flush,revision:()=>revision,unsaved:()=>!!(dirty || pending),stop:()=>{stopped=true;clearTimeout(timer);},
       committed:id=>{revision=id+'-done';pending=null;dirty=false;clearTimeout(timer);}};
   };
 

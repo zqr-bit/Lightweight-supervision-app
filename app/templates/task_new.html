@@ -261,9 +261,7 @@
         '<label class="field field-full"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select><small class="reviewer-hint" data-role="reviewer"></small></label>' +
         '<div class="field field-full"><span>协办部门（仅知会，可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
 
-        (item.unmatched && item.unmatched.length ?
-          '<label class="field field-full cc-check"><span>原文协办未匹配 · '+ DB.escapeHtml(item.unmatched.join('、')) +
-          '</span><span><input type="checkbox" data-field="resolved"> <b data-role="decision"></b></span></label>' : '') +
+        '<div data-role="resolution" class="field-full" hidden></div>' +
         '<label class="field field-full"><span>事项描述</span><textarea class="textarea" data-field="description" rows="3" maxlength="2000" placeholder="办理要求、交付成果、配合事项等"></textarea></label>' +
       '</div><div class="row-nav"><button type="button" class="link-btn" data-act="prev">上一条</button>' +
       '<button type="button" class="link-btn" data-act="next">下一条</button></div></div>';
@@ -280,7 +278,7 @@
       var hid = Number(cb.getAttribute('data-helper'));
       cb.checked = item.helper_dept_ids.indexOf(hid) >= 0 && hid !== Number(item.owner_dept_id);
     });
-    if (!item.original && !sourceFileId && !item.unmatched) {
+    if (!item.original && !sourceFileId) {
       const optional = document.createElement('details');
       optional.className = 'field-full optional-fields';
       optional.innerHTML = '<summary>协办知会和事项描述（选填）</summary>';
@@ -321,6 +319,35 @@
     return items.filter(function (it) { return it.enabled; }).length;
   }
 
+  // Use the same parser as dispatch. Superseded responses must not update an edited row.
+  const helperChecks = new WeakMap();
+  function checkHelpers(item) {
+    item.resolved = false;
+    const previous = helperChecks.get(item);
+    if (previous) clearTimeout(previous.timer);
+    const check = {text:item.description};
+    helperChecks.set(item,check);
+    check.run = function() {
+      clearTimeout(check.timer);
+      if (check.request) return check.request;
+      check.request = DB.api('POST','/api/v1/minutes/check-helpers',{description:check.text})
+        .then(result=>{
+          if (helperChecks.get(item)!==check) return;
+          item.unmatched = [...new Set([...(item.original?.unmatched || []),...result.unmatched_helpers])];
+          helperChecks.delete(item);
+        }).catch(()=>{check.failed=true;})
+        .finally(()=>{
+          const card = itemList.children[items.indexOf(item)];
+          if (!card) return;
+          updateRow(card,item);
+          updateCounts();
+          draft.edit();
+        });
+      return check.request;
+    };
+    check.timer=setTimeout(check.run,160);
+  }
+
   function problems(it) {
     const errors = {};
     if (!it.title.trim()) errors.title = '填写事项标题';
@@ -335,7 +362,9 @@
     if (!it.owner_dept_id) errors.owner_dept_id = '选择主办部门';
     else if (!reviewerMap[it.owner_dept_id]) errors.owner_dept_id = '主办部门缺少负责人';
     else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
-    if (it.unmatched && it.unmatched.length && !it.resolved) errors.resolved = '请核对原文中的协办部门并确认知会选择';
+    const checking=helperChecks.get(it);
+    if (checking) errors.description=checking.failed ? '协办核对失败，请点击核对重试' : '正在核对协办部门…';
+    else if (it.unmatched && it.unmatched.length && !it.resolved) errors.resolved = it.helper_dept_ids.length ? '请核对上方知会范围并勾选确认' : '请选择协办部门，或确认无需知会';
     if (it.helper_dept_ids.some(id => !(helperNames[id] || []).length)) errors.helper = '协办部门缺少知会人';
     return errors;
   }
@@ -352,12 +381,18 @@
     const edited = fields.filter(key => changed(it,key));
     const state = card.querySelector('.row-state');
     const messages = Object.values(errors);
-    const resolution = card.querySelector('[data-field=resolved]');
-    if (resolution) {
-      resolution.checked = !!it.resolved;
-      card.querySelector('[data-role=decision]').textContent = it.helper_dept_ids.length ?
+    const box=card.querySelector('[data-role=resolution]');
+    box.hidden=!(it.unmatched && it.unmatched.length) || helperChecks.has(it);
+    if (!box.hidden) {
+      if (!box.firstChild) {
+        box.innerHTML='<label class="field cc-check"><span data-role="unknown"></span>'+
+          '<span><input type="checkbox" data-field="resolved"> <b data-role="decision"></b></span></label>';
+      }
+      box.querySelector('[data-role=unknown]').textContent='协办待匹配 · '+it.unmatched.join('、');
+      box.querySelector('[data-field=resolved]').checked=!!it.resolved;
+      box.querySelector('[data-role=decision]').textContent = it.helper_dept_ids.length ?
         '已核对，仅知会 ' + it.helper_dept_ids.map(deptName).join('、') : '已核对，本条无需知会';
-    }
+    } else box.replaceChildren();
     const unmapped = (it.reviewHints || []).filter(h => (!it.resolved && h.startsWith('协办待匹配')) ||
                      (!it.owner_dept_id && h.startsWith('主办待匹配')));
     card.classList.toggle('needs-work', !!messages.length);
@@ -576,8 +611,13 @@
     itemsPanel.scrollIntoView({ block: 'start' });
   }
 
-  function goConfirm() {
+  async function goConfirm() {
     DB.clearError(itemsError);
+    const checks=items.filter(it=>it.enabled && helperChecks.has(it)).map(it=>{
+      if (helperChecks.get(it).failed) checkHelpers(it);
+      return helperChecks.get(it).run();
+    });
+    if (checks.length) await Promise.all(checks);
     var err = validateEnabled();
     if (err) {
       DB.showError(itemsError, err.message);
@@ -719,6 +759,28 @@
       }
       pendingId = null;
       backBtn.disabled = false;
+      if (sending && e.code==='HELPER_UNRESOLVED' && Number.isInteger(e.itemIndex)) {
+        const item=items.filter(it=>it.enabled)[e.itemIndex];
+        if (item) {
+          item.resolved=false;
+          if (e.unmatched?.length) item.unmatched=e.unmatched;
+          missingOnly=false;
+          active=items.indexOf(item);
+          goStep2();
+          const card=itemList.children[active];
+          card.classList.add('checked');
+          updateRow(card,item);
+          DB.showError(itemsError,'第 '+(active+1)+' 条 · 请核对协办部门，已保留填写内容。');
+          const input=card.querySelector('[data-field=resolved]') || card.querySelector('[data-helper]:checked');
+          if (input) {
+            const optional=input.closest('details');
+            if (optional) optional.open=true;
+            input.focus({preventScroll:true});
+            input.closest('.field').scrollIntoView({block:'center',behavior:'instant'});
+          }
+          return;
+        }
+      }
       DB.showError(dispatchError,e.message || '派发失败，请重新核对');
     }
   }
@@ -834,7 +896,10 @@
         });
         updateCardReviewer(card,item);
       } else if (field === 'type_id') item.type_id = t.value ? Number(t.value) : null;
-      else item[field] = t.value;
+      else if (field==='description' && item.description!==t.value) {
+        item.description=t.value;
+        checkHelpers(item);
+      } else item[field] = t.value;
     }
     updateRow(card,item);
     updateCounts();
@@ -862,6 +927,8 @@
       const item = items[idx];
       if (!(await DB.confirmDecision('恢复识别值？','恢复识别值',item.title,'此条的人工修改将被替换，勾选状态保持不变。'))) return;
       item.resolved=false;
+      helperChecks.delete(item);
+      item.unmatched=(item.original.unmatched || []).slice();
       fields.forEach(key => { item[key] = key === 'helper_dept_ids' ? item.original[key].slice() : item.original[key]; });
     } else if (act === 'remove') {
       if (!(await DB.confirmDecision('从本次清单中移除？','移除',items[idx].title || '未命名事项','原始纪要不会改变。'))) return;
@@ -892,6 +959,9 @@
   if (saved.items && saved.items.length) {
     restoring = true;
     items = saved.items;
+    items.forEach(item=>{
+      if (!pendingId && !item.resolved && item.description && item.description!==item.original?.description) checkHelpers(item);
+    });
     active = saved.active || 0;
     sourceFileId = saved.file_id || null;
     sourceFileNameSync = saved.name || '';

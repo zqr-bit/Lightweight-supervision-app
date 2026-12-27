@@ -14,7 +14,7 @@ import re
 from datetime import date, datetime, timedelta
 
 from . import config
-from . import db
+from . import db, rounds
 from .timeutil import at, iso_to_date, md, now_bj, to_iso, today_bj
 
 
@@ -810,15 +810,16 @@ def is_annual(task):
 def monthly_confirmed(conn, task, day):
     if task["stage"] != "working" or not is_annual(task):
         return False
-    last = conn.execute("""SELECT action,created_at FROM events WHERE task_id=?
+    start = rounds.boundary(conn,task["id"])
+    last = conn.execute("""SELECT action,created_at FROM events WHERE task_id=? AND id>?
         AND action IN ('report','confirm_progress','reject','transfer','assign','submit_close')
         AND substr(created_at,1,10)<=? ORDER BY id DESC LIMIT 1""",
-        (task["id"],day.isoformat())).fetchone()
+        (task["id"],start,day.isoformat())).fetchone()
     if not last or last["action"] != "confirm_progress":
         return False
     # A late confirmation of last month's report does not satisfy this month's reporting duty.
-    report = conn.execute("""SELECT created_at,actor_id FROM events WHERE task_id=? AND action='report'
-        AND created_at<=? ORDER BY id DESC LIMIT 1""",(task["id"],last["created_at"])).fetchone()
+    report = conn.execute("""SELECT created_at,actor_id FROM events WHERE task_id=? AND id>? AND action='report'
+        AND created_at<=? ORDER BY id DESC LIMIT 1""",(task["id"],start,last["created_at"])).fetchone()
     return bool(report and report["actor_id"]==task["assignee_id"] and report["created_at"][:7]==day.isoformat()[:7])
 
 
@@ -948,10 +949,15 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
     pending_reject = pending_reject_event(mode_event, task["stage"])
     t = decorate_task(task, helpers, last_event, user, today, pending_reject)
     t["events"] = events
+    t["work_change"] = rounds.current(conn,task_id)
+    t["round_id"] = t["work_change"].get("event_id",0)
+    current_events = [e for e in events if e["id"] > t["round_id"] and e["actor_id"] == task["assignee_id"]]
+    t["previous_submission"] = next((e for e in reversed(events) if e["action"]=="submit_close"
+                                     and e["id"] < t["round_id"]),None)
     t["reviewer_active"] = bool(task["reviewer_active"])
     # 最新进展（最近一次填报或闭环申请）
     latest_note = None
-    for e in reversed(events):
+    for e in reversed(current_events):
         if e["action"] in ("report", "submit_close"):
             latest_note = {
                 "note": e["note"], "actor_name": e["actor_name"], "created_at": e["created_at"],
@@ -960,6 +966,7 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
             break
     t["latest_note"] = latest_note
     # 当前有效的退回（最近一条推进类事件为退回且事项未终结；更正 / 改派 / 转交后仍保持）
+    t["previous_reject"] = bool(pending_reject and pending_reject["id"] < t["round_id"])
     t["latest_reject"] = None
     if pending_reject:
         le = pending_reject
@@ -999,7 +1006,7 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
         ).fetchall()
         t["amend_assignees"] = [dict(r) for r in rows]
     last_submit = None
-    for e in reversed(events):
+    for e in reversed(current_events):
         if e["action"] == "submit_close":
             last_submit = e["created_at"]
             break
@@ -1357,7 +1364,8 @@ def _dispatch(conn, actor_id, items, now, notify, request_id, *, single):
             except AppError as exc:
                 if single:
                     raise
-                raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}") from exc
+                raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}",
+                               {**exc.extra,"item_index":idx-1}) from exc
         created = [_insert_new_task(conn, actor_id, actor["name"], v, now, notify) for v in prepared]
         result = created[0] if single else {"items": created, "count": len(created)}
         if request_id:
@@ -1422,14 +1430,14 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
     if not isinstance(unresolved,list) or len(unresolved)>50 or any(
             not isinstance(n,str) or not n.strip() or len(n)>120 for n in unresolved):
         raise AppError(422, "VALIDATION_ERROR", "请核对协办部门名称")
-    if source_file_id:
-        from . import minutes
-        unresolved = list(dict.fromkeys(unresolved + minutes.unmatched_helpers(conn,description)))
+    from . import minutes
+    unresolved = list(dict.fromkeys(unresolved + minutes.unmatched_helpers(conn,description)))
     helper_note = ""
     if unresolved:
         decision = data.get("helper_decision")
         if decision != ("selected" if helper_ids else "skip"):
-            raise AppError(422, "HELPER_UNRESOLVED", "请核对未匹配的协办部门，选择知会部门或明确无需知会")
+            raise AppError(422, "HELPER_UNRESOLVED", "请核对未匹配的协办部门，选择知会部门或明确无需知会",
+                           {"field":"resolved","unmatched_helpers":unresolved})
         selected = [conn.execute("SELECT name FROM departments WHERE dept_id=?", (hid,)).fetchone()["name"]
                     for hid in helper_ids]
         helper_note = "。原文协办待匹配（" + "、".join(unresolved) + "），人工核对后" + (
@@ -1476,6 +1484,7 @@ def _validate_proof_files(conn, task_id: int, actor_id: str, file_ids) -> list[i
     if not isinstance(file_ids, (list, tuple)) or not file_ids:
         raise AppError(422, "VALIDATION_ERROR", "申请闭环必须上传至少一份证明附件")
     out: list[int] = []
+    start = rounds.boundary(conn,task_id)
     for fid in file_ids:
         try:
             fid = int(fid)
@@ -1488,6 +1497,9 @@ def _validate_proof_files(conn, task_id: int, actor_id: str, file_ids) -> list[i
             raise AppError(422, "INVALID_ATTACHMENT", "证明附件无效")
         if f["task_id"] != task_id or f["uploader_id"] != actor_id:
             raise AppError(422, "INVALID_ATTACHMENT", "证明附件不属于本次事项或非本人上传")
+        proof = conn.execute("SELECT event_id FROM proof_rounds WHERE file_id=?",(fid,)).fetchone()
+        if (proof["event_id"] if proof else 0) != start:
+            raise AppError(409,"PROOF_CHANGED","证明属于变更前的事项，请按当前要求重新上传")
         used = conn.execute("SELECT 1 FROM event_files WHERE file_id = ? LIMIT 1", (fid,)).fetchone()
         if used:
             raise AppError(422, "INVALID_ATTACHMENT", "该附件已用于其他提交，请重新上传")
@@ -1613,6 +1625,10 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         # 3) version
         if task["version"] != version:
             raise AppError(409, "VERSION_CONFLICT", "事项已更新，请刷新后重试")
+
+        if action in ("report","submit_close") and "round_id" in payload and (
+                payload["round_id"] != rounds.boundary(conn,task_id)):
+            raise AppError(409,"WORK_CHANGED","办理内容已变更，请重新核对材料")
 
         # 4) 字段与附件归属
         new_stage = stage
@@ -1846,6 +1862,20 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 raise AppError(422, "NO_ASSIGNEE", "主办部门暂无可指定经办人")
             if "assignee_id" in updates and not any(m["userid"] == next_worker for m in members):
                 raise AppError(422, "INVALID_ASSIGNEE", "所选成员不能办理该事项")
+        if action in ("report","submit_close"):
+            from . import drafts
+            drafts.check_submission(conn,task,actor_id,action,payload,ev_note,link_files)
+
+        material = set(updates) & {"title","description","source","occurred_on","type_id","owner_dept_id","assignee_id"}
+        restart = bool(material and action in ("amend","transfer"))
+        if action == "amend" and payload.get("correction_only") is True:
+            if (not material or not material <= {"title","description"} or
+                    not all(rounds.short_correction(task[k],updates[k]) for k in material)):
+                raise AppError(422,"INVALID_CORRECTION","仅支持订正标题或描述中的单个错别字，其他调整请按事项变更办理")
+            ev_note += "。管理员确认仅订正错别字，办理要求不变"
+            restart = False
+        if restart:
+            ev_note += "。本次办理重新开始，旧证明仅供查阅"
         if new_stage not in TERMINAL_STAGES and (stage != new_stage or
                 {"assignee_id","owner_dept_id","reviewer_id","type_id"} & updates.keys()):
             conn.execute("""UPDATE notifications SET status='cancelled',last_error='stage_changed',
@@ -1867,11 +1897,9 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             vals.append(v)
         vals.append(task_id)
         snapshot_task(conn, task, now)
-        if "assignee_id" in updates or new_stage in TERMINAL_STAGES or action == "submit_close":
+        if new_stage in TERMINAL_STAGES:
             conn.execute("DELETE FROM editor_drafts WHERE draft_key IN (?,?)",
                          (f"fill-{task_id}-close",f"fill-{task_id}-progress"))
-        elif action == "report":
-            conn.execute("DELETE FROM editor_drafts WHERE draft_key=?", (f"fill-{task_id}-progress",))
         conn.execute(f"UPDATE tasks SET {', '.join(set_parts)} WHERE id = ?", vals)
 
         if "reviewer_id" in updates:
@@ -1882,6 +1910,8 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             _replace_helpers(conn, task_id, helper_ids_update)
 
         event_id = _insert_event(conn, task_id, action, actor_id, ev_note, stage, new_stage, now)
+        if restart:
+            rounds.record(conn,task_id,event_id,to_iso(now),task["title"],ev_note)
         if helper_ids_update is not None:
             for uid in old_cc - new_cc:
                 conn.execute("""UPDATE notifications SET status='cancelled',last_error='helper_changed'
@@ -2213,7 +2243,7 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
         as_of_date = today_bj()
 
     where = ["t.stage != 'cancelled'", "t.occurred_on <= ?"]
-    params: list = [as_of_date.isoformat()] * 3
+    params: list = [as_of_date.isoformat()] * 4
     if dept_id:
         where.append("t.owner_dept_id = ?")
         params.append(int(dept_id))
@@ -2230,7 +2260,10 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
         _as_of_tasks("?") + """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
                   d.name AS dept_name, d.sort AS dept_sort, tt.name AS type_name,
                   (SELECT MAX(e.created_at) FROM events e
-                   WHERE e.task_id = t.id AND e.action = 'submit_close' AND substr(e.created_at, 1, 10) <= ?) AS last_submit_close_at
+                   WHERE e.task_id = t.id AND e.actor_id=t.assignee_id AND e.action='submit_close'
+                     AND substr(e.created_at,1,10)<=? AND e.id>COALESCE((
+                         SELECT MAX(r.event_id) FROM task_rounds r
+                         WHERE r.task_id=t.id AND substr(r.changed_at,1,10)<=?),0)) AS last_submit_close_at
            FROM dated_tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
            JOIN task_types tt ON tt.id = t.type_id
            WHERE """ + " AND ".join(where),
@@ -2546,7 +2579,7 @@ def _safe_filename(filename: str) -> str:
 
 
 def create_file(conn, uploader_id: str, filename: str, content: bytes, purpose: str,
-                task_id: int | str | None = None, content_type: str = "",
+                task_id: int | str | None = None, content_type: str = "", round_id: int | None = None,
                 now: datetime | None = None) -> dict:
     now = now or now_bj()
     actor = user_context(conn, uploader_id)
@@ -2580,14 +2613,25 @@ def create_file(conn, uploader_id: str, filename: str, content: bytes, purpose: 
         if task["stage"] != "working":
             raise AppError(409, "STAGE_CONFLICT", "当前阶段无需上传证明附件")
 
-    storage_key = db.save_upload_bytes(content, name)
+        upload_round = rounds.boundary(conn, task_id_int)
+        if round_id is not None and round_id != upload_round:
+            raise AppError(409,"WORK_CHANGED","事项已变更，请先核对最新内容再上传证明")
+
     with db.tx(conn):
+        if purpose=="proof":
+            current = get_task_row_or_404(conn, task_id_int)
+            if (current["stage"]!="working" or current["assignee_id"]!=uploader_id
+                    or not current["assignee_active"] or rounds.boundary(conn,task_id_int)!=upload_round):
+                raise AppError(409,"WORK_CHANGED","事项已变更，请先核对最新内容再上传证明")
+        storage_key = db.save_upload_bytes(content, name)
         cur = conn.execute(
             """INSERT INTO files (storage_key, name, uploader_id, purpose, task_id, size, content_type, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
             (storage_key, name, uploader_id, purpose, task_id_int, len(content), content_type or "", to_iso(now)),
         )
         file_id = int(cur.fetchone()["id"])
+        if purpose=="proof" and upload_round:
+            conn.execute("INSERT INTO proof_rounds(file_id,event_id) VALUES(?,?)",(file_id,upload_round))
     return {"file_id": file_id, "name": name, "size": len(content)}
 
 

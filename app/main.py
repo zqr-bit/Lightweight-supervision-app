@@ -595,11 +595,7 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
         return RedirectResponse(f"/tasks/{task_id}?notice=" + quote("当前阶段无需填报，请查看事项详情。"), status_code=302)
     if "report" not in task["allowed_actions"]:
         raise AppError(403, "FORBIDDEN", "仅该事项的经办人可填报进度或申请闭环")
-    last_note = ""
-    for e in reversed(task["events"]):
-        if e["action"] in ("report", "submit_close"):
-            last_note = e["note"]
-            break
+    last_note = (task["latest_note"] or {}).get("note","")
     if mode == "close":
         fill_mode = "close"
     elif mode == "progress":
@@ -611,6 +607,7 @@ def page_task_fill(request: Request, conn=Depends(get_conn), task_id: int = 0, m
     ctx.update({
         "task": task, "mode": fill_mode,
         "draft": drafts.load(conn,user["userid"],f"fill-{task_id}-{fill_mode}"),
+        "previous_draft": drafts.load(conn,user["userid"],f"archived-{task['round_id']}-fill-{task_id}-{fill_mode}"),
         "last_note": last_note,
         "reviewer_name": task["reviewer_name"],
         "max_mb": config.MAX_UPLOAD_BYTES // (1024 * 1024),
@@ -815,12 +812,12 @@ def api_me(request: Request, conn=Depends(get_conn)):
 @app.post("/api/v1/files")
 async def api_upload_file(request: Request, conn=Depends(get_conn),
                           file: UploadFile = File(...), purpose: str = Form(...),
-                          task_id: str = Form(None)):
+                          task_id: str = Form(None), round_id: int | None = Form(None)):
     user = api_user(request, conn)
     content = await file.read()
     res = workflow.create_file(
         conn, user["userid"], file.filename or "未命名文件", content, purpose.strip(),
-        task_id=task_id, content_type=file.content_type or "",
+        task_id=task_id, content_type=file.content_type or "", round_id=round_id,
     )
     return JSONResponse(res, status_code=201)
 
@@ -834,6 +831,15 @@ def api_download_file(request: Request, file_id: int, conn=Depends(get_conn)):
         media_type=f["content_type"] or "application/octet-stream",
         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"},
     )
+
+
+@app.post("/api/v1/minutes/check-helpers")
+def api_check_helpers(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request,conn)
+    if not user["can_create"]:
+        raise AppError(403,"FORBIDDEN","仅建单人可核对协办")
+    description = workflow._clean_text(payload.get("description"),"事项描述",required=False,max_len=2000)
+    return {"unmatched_helpers":minutes.unmatched_helpers(conn,description)}
 
 
 @app.post("/api/v1/minutes/extract")

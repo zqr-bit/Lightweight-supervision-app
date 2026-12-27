@@ -3,7 +3,7 @@ import json
 import re
 from datetime import timedelta
 
-from . import db, workflow as wf
+from . import db, rounds, workflow as wf
 from .timeutil import now_bj, to_iso
 
 
@@ -34,7 +34,7 @@ def save(conn,user,key,payload):
         prev = load(conn,uid,key)
         if prev == body:
             return {"saved":True}
-        if prev.get("revision") != payload.get("previous"):
+        if prev.get("revision") == body["revision"] or prev.get("revision") != payload.get("previous"):
             raise wf.AppError(409,"DRAFT_CONFLICT","其他页面已更新该草稿，请刷新核对，避免覆盖或重复派发")
         if key == "new" and user["can_create"]:
             items = body.get("items")
@@ -49,6 +49,8 @@ def save(conn,user,key,payload):
             task = wf.get_task_row_or_404(conn,tid)
             if "report" not in wf.allowed_actions(conn,user,task):
                 raise wf.AppError(409,"STAGE_CONFLICT","事项已转交或不在填报阶段，不能继续保存")
+            if body.get("round_id",0) != rounds.boundary(conn,tid):
+                raise wf.AppError(409,"WORK_CHANGED","办理内容已变更，请查看变更并重新核对材料")
             if body.get("uploaded"):
                 if not isinstance(body["uploaded"],list) or not all(isinstance(f,dict) for f in body["uploaded"]):
                     raise wf.AppError(422,"INVALID_DRAFT","附件格式有误")
@@ -57,6 +59,25 @@ def save(conn,user,key,payload):
             raise wf.AppError(403,"FORBIDDEN","无权保存该草稿")
         _put(conn,uid,key,body)
     return {"saved":True}
+
+
+def check_submission(conn, task, uid, action, payload, note, file_ids):
+    """Run under the workflow write lock, before binding files or inserting the event."""
+    tid = task["id"]
+    if payload.get("userid",uid) != uid:
+        raise wf.AppError(403,"ACCOUNT_CHANGED","当前登录账号已变化，请重新打开事项")
+    key = f"fill-{tid}-" + ("close" if action=="submit_close" else "progress")
+    body = load(conn,uid,key)
+    revision = payload.get("draft_revision")
+    if not body and revision is None:
+        return  # Direct submissions without a saved draft are supported.
+    if (not body or revision != body["revision"] or
+            (body.get("note") or "").strip() != note or
+            [f["file_id"] for f in body.get("uploaded",[])] != file_ids):
+        raise wf.AppError(409,"DRAFT_CONFLICT","另一处已保存新版或草稿已过期。本页未提交，请先查看最新版。")
+    if body.get("round_id",0) != rounds.boundary(conn,tid):
+        raise wf.AppError(409,"WORK_CHANGED","办理内容已变更，请重新核对材料")
+    conn.execute("DELETE FROM editor_drafts WHERE userid=? AND draft_key=?",(uid,key))
 
 
 def finish_batch(conn,uid,request_id,result):

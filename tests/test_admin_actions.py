@@ -159,7 +159,9 @@ def test_cancel_excluded_from_stats(conn):
 def test_detail_submit_close_fields(conn):
     t = _pending(conn)
     tid = t["id"]
-    workflow.apply_action(conn, tid, "liqiang", action="assign", version=1, assignee_id="wangfang", notify=False)
+    # The assignment must predate the historical submission and statistics cutoff.
+    workflow.apply_action(conn, tid, "liqiang", action="assign", version=1, assignee_id="wangfang",
+                          now=dt(2026,11,11), notify=False)
     fid = workflow.create_file(conn, "wangfang", "验收.txt", b"ok", "proof", task_id=tid)["file_id"]
     workflow.apply_action(conn, tid, "wangfang", action="submit_close", version=2, note="完成",
                           file_ids=[fid], now=dt(2026, 11, 18), notify=False)

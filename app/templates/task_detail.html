@@ -22,7 +22,13 @@
           <div class="meta-wide"><dt>来源 / 依据</dt><dd>{{ t.source }}</dd></div>
           <div><dt>建单日期</dt><dd>{{ t.created_date }}</dd></div>
           {% if t.closed_at %}<div><dt>销号时间</dt><dd>{{ t.closed_at[:16]|replace('T', ' ') }}</dd></div>{% endif %}
-          {% if t.last_submit_close_at %}<div><dt>最近申请闭环</dt><dd>{{ t.last_submit_close_at[:16]|replace('T', ' ') }}{% if t.assignee_submitted_on_time is sameas true %} · 经办人按期提交{% elif t.assignee_submitted_on_time is sameas false %} · 经办人逾期提交{% endif %}</dd></div>{% endif %}
+          {% if t.last_submit_close_at %}<div><dt>最近申请闭环</dt><dd>{{ t.last_submit_close_at[:16]|replace('T', ' ') }}{% if t.assignee_submitted_on_time is sameas true %} · 经办人按期提交{% elif t.assignee_submitted_on_time is sameas false %} · 经办人逾期提交{% endif %}</dd></div>
+          {% elif t.assignee_id and t.round_id %}
+          <div><dt>本次办理</dt><dd>{{ t.assignee_name }} · 现经办人尚未提交闭环申请</dd></div>
+          {% endif %}
+          {% if t.previous_submission %}
+          <div><dt>历史申请</dt><dd>{{ t.previous_submission.actor_name }} · {{ t.previous_submission.created_at[:16]|replace('T',' ') }}（变更前）</dd></div>
+          {% endif %}
         </dl>
 
         {% if t.description %}
@@ -82,7 +88,7 @@
         {% endif %}
         {% if t.latest_reject %}
         <div class="inline-warn">
-          <strong>已退回：</strong>{{ t.latest_reject.note }}
+          <strong>{{ "变更前退回记录" if t.previous_reject else "已退回" }}</strong> · {{ t.latest_reject.note }}
           <span class="warn-meta">{{ t.latest_reject.actor_name }} · {{ t.latest_reject.time_text }}</span>
         </div>
         {% endif %}
@@ -111,7 +117,7 @@
 
         {% if 'report' in acts or 'submit_close' in acts %}
         <div class="action-block">
-          <p class="action-lead">{% if t.latest_reject %}事项已退回，请按退回原因补充材料后重新提交。{% else %}日常填报只需进度说明；完成后申请闭环并上传证明附件。{% endif %}</p>
+          <p class="action-lead">{% if t.previous_reject %}请按变更后的要求办理，申请闭环时需重新上传证明。{% elif t.latest_reject %}事项已退回，请按退回原因补充材料后重新提交。{% else %}日常填报只需进度说明；完成后申请闭环并上传证明附件。{% endif %}</p>
           <div class="action-buttons">
             {% if t.fill_mode == 'close' %}
             <a class="btn btn-primary btn-block" href="/tasks/{{ t.id }}/fill?mode=close">申请闭环</a>
@@ -165,6 +171,10 @@
           {% if owner_locked %}<p class="form-hint">审核中仅可改期。更换事项或经办人，请先退回并重新提报。</p>{% endif %}
           <p class="form-hint">改期后按新日期提醒和统计，原日期与改期原因保留在办理记录中。</p>
           <label class="field"><span>标题</span><input class="input" id="amendTitle"{% if owner_locked %} disabled{% endif %} maxlength="120" value="{{ t.title }}"></label>
+          <div id="titleImpact" class="inline-info" hidden>
+            <p>变更事项将重新计算办理进度，旧证明仅供查阅。</p>
+            <label><input type="checkbox" id="typoOnly"> 仅订正一个错别字，办理要求和证明范围不变</label>
+          </div>
           <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
           <label class="field">
             {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
@@ -302,6 +312,13 @@
   if (amendOwner) amendOwner.addEventListener('change', syncAmendAssignees);
   syncAmendAssignees();
   var amendBtn = document.getElementById('amendBtn');
+  const amendTitle=document.getElementById('amendTitle');
+  const typoOnly=document.getElementById('typoOnly');
+  const oldTitle={{ task.title|tojson }};
+  if (amendTitle) amendTitle.addEventListener('input',function(){
+    document.getElementById('titleImpact').hidden=this.value.trim()===oldTitle;
+    typoOnly.checked=false;
+  });
   if (amendBtn) amendBtn.addEventListener('click', async function () {
     var payload = {
       action: 'amend',
@@ -314,6 +331,10 @@
       delete payload.title;
       delete payload.owner_dept_id;
     } else if (amendAssignee && amendAssignee.value) payload.assignee_id = amendAssignee.value;
+    if (typoOnly.checked) payload.correction_only=true;
+    const newWork=!!(payload.assignee_id || (payload.title && payload.title.trim()!==oldTitle && !payload.correction_only)
+      || (payload.owner_dept_id && payload.owner_dept_id!=={{ task.owner_dept_id }}));
+    const impact=newWork ? ' · 重新办理，旧证明仅供查阅' : ' · 保留现有材料和办理进度';
     const oldDue = {{ task.due_on|tojson }};
     if (payload.due_on !== oldDue) {
       if (!payload.due_on || !payload.note.trim()) {
@@ -322,13 +343,13 @@
         return;
       }
       if (!await DB.confirmDecision('确认调整截止日期？','确认改期',payload.title || {{ task.title|tojson }},
-          oldDue + ' → ' + payload.due_on + ' · ' + payload.note)) return;
+          oldDue + ' → ' + payload.due_on + ' · ' + payload.note + impact)) return;
       run(amendBtn,payload,'截止日期已调整，提醒将按新日期执行');
       return;
     }
     if (amendOwner.disabled) return DB.showError(errEl,'请选择新的截止日期并填写改期原因');
     if (await DB.confirmDecision('确认更正事项？','保存更正',payload.title,
-        '原事项为「' + {{ task.title|tojson }} + '」' + (payload.assignee_id ? '，经办人调整为 ' + amendAssignee.selectedOptions[0].textContent : ''))) {
+        '原事项为「' + {{ task.title|tojson }} + '」' + (payload.assignee_id ? '，经办人调整为 ' + amendAssignee.selectedOptions[0].textContent : '') + impact)) {
       run(amendBtn, payload, '已更正事项信息');
     }
   });
