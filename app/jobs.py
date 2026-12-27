@@ -158,6 +158,31 @@ def generate_reminders(conn, now: datetime | None = None) -> dict:
 
             # 1) 周期提醒（按类型规则）
             slot = _latest_slot(rule, created_dt, now)
+            annual = task["type_name"] == "年度专项" and rule.get("period") == "monthly"
+            if annual and (now.date() > date.fromisoformat(task["due_on"]) or
+                           (slot and (slot.year, slot.month) != (now.year, now.month))):
+                slot = None
+            if annual and slot and task["stage"] in ("working", "progress_review"):
+                # 以当月填报和确认事件为依据。退回后重新催办，不把月报漏报算作事项逾期。
+                month = slot.strftime("%Y-%m")
+                latest = conn.execute("""SELECT action FROM events WHERE task_id=? AND created_at>=?
+                    AND created_at<=? AND action IN ('report','reject','transfer','assign')
+                    ORDER BY id DESC LIMIT 1""", (tid, month+"-01T00:00:00+08:00",to_iso(now))).fetchone()
+                confirmed = task["stage"] == "working" and latest and latest["action"] == "report"
+                if not confirmed:
+                    reviewing = task["stage"] == "progress_review"
+                    follow = now >= slot + timedelta(days=3)
+                    key = "follow" if follow else "first"
+                    for rid in _regular_recipients(task, recipients):
+                        if reviewing:
+                            text = "阶段报告待您确认"
+                        elif rid == task["reviewer_id"]:
+                            text = "请督促经办人提交阶段报告"
+                        else:
+                            text = "请填报阶段进展、存在问题和下一步计划"
+                        prefix = "再次提醒 · " if follow else ""
+                        add(rid,"remind_regular",f"{prefix}{month} {text}。",f"rem:{tid}:monthly:{month}:{key}:{task['stage']}:{rid}")
+                slot = None
             if slot is not None:
                 line = "事项正在签批，请及时处理。" if waiting else _regular_line(task)
                 for rid in waiting or _regular_recipients(task, recipients):

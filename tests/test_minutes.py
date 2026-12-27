@@ -214,3 +214,32 @@ def test_extract_api_rejects_non_minutes_file(client, conn):
     login(client, "zhangwei")
     r = client.post("/api/v1/minutes/extract", json={"file_id": proof["file_id"]})
     assert r.status_code == 404 and r.json()["code"] == "FILE_NOT_FOUND"
+
+
+def test_unknown_owner_no_invented_deadline(conn):
+    text = "会议时间：2026年12月21日\n星海工作组主办、电力营销部协办，业务方面，项目推进是趋势，完善验收流程。"
+    item = minutes.extract_candidates(conn,"月度纪要.txt",text.encode())[0]
+    assert item["source_owner"] == "星海工作组" and not item["owner_dept_id"]
+    assert item["helper_names"] == ["电力营销部"]
+    assert item["title"] == "完善验收流程"
+    assert not item["due_on"] and "截止日期待确认" in item["review_hints"]
+
+
+def test_review_keeps_source_and_separates_helpers(client):
+    login(client,"zhangwei")
+    source = """会议时间：2026年12月26日
+工程管理部主办，生产技术部、财务资产部协办。组织设备验收，安全监察部列席。2027年1月31日前完成。
+生产技术部主办。推进设备治理年度专项，2028年2月底前提交报告。"""
+    up = client.post("/api/v1/files",data={"purpose":"minutes"},
+                     files={"file":("月度分析会纪要.txt",source.encode(),"text/plain")})
+    data = {"file_id":up.json()["file_id"]}
+    result = client.post("/api/v1/minutes/extract",json=data).json()
+    assert result["source_text"] == source
+    a,b = result["candidates"]
+    assert a["helper_dept_ids"] == [13,15]
+    assert a["owner_dept_id"] == 11 and a["due_on"] == "2027-01-31"
+    assert b["type_name"] == "年度专项" and b["due_on"] == "2028-02-29"
+    client.cookies.clear()
+    login(client,"liuyang")
+    assert client.post("/api/v1/minutes/extract",json=data).status_code == 403
+    assert client.post("/api/v1/tasks",json={**a,"source_file_id":data["file_id"]}).status_code == 422

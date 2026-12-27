@@ -269,3 +269,22 @@ def test_cancel_cmd_never_runs_for_closed_and_repeatable(conn):
     second = jobs.run_reminders(now=dt(2026, 11, 10, 10, 5))
     assert first["planned"] == 2 and first["sent"] == 2
     assert second["planned"] == 0 and second["sent"] == 0 and second["failed"] == 0
+
+
+def test_annual_monthly_followup_and_confirmation(conn):
+    tid = _task(conn, type_id=3, due="2027-12-31", created=(2027,1,1,9,0))
+    def tick(m,d):
+        return jobs.generate_reminders(conn,dt(2027,m,d,9))["planned"]
+    assert tick(1,4)==0 and tick(1,5)==2 and tick(1,6)==0
+    assert tick(1,8)==2 and tick(1,9)==0
+    workflow.apply_action(conn,tid,"wangfang",action="report",note="进度",version=2,now=dt(2027,1,10,10),notify=False)
+    assert tick(1,11)==1
+    assert _notes(conn,tid)[-1]["recipient_id"]=="liqiang"
+    workflow.apply_action(conn,tid,"liqiang",action="confirm_progress",version=3,now=dt(2027,1,11,11),notify=False)
+    assert tick(1,12)==0
+    assert all(n["status"]=="cancelled" for n in _notes(conn,tid))
+    assert tick(2,5)==2
+    workflow.apply_action(conn,tid,"wangfang",action="report",note="已提交",version=4,now=dt(2027,2,6,10),notify=False)
+    workflow.apply_action(conn,tid,"liqiang",action="confirm_progress",version=5,now=dt(2027,2,7,11),notify=False)
+    assert tick(2,8)==0
+    assert tick(3,5)==2

@@ -1254,7 +1254,7 @@ def create_task(conn, actor_id: str, data: dict, now: datetime | None = None,
         raise AppError(401, "UNAUTHENTICATED", "请先登录")
     if not actor["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可建单派发")
-    v = _prepare_new_task(conn, data)
+    v = _prepare_new_task(conn, data, actor)
     with db.tx(conn):
         return _insert_new_task(conn, actor_id, actor["name"], v, now, notify)
 
@@ -1280,7 +1280,7 @@ def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
         if not isinstance(item, dict):
             raise AppError(422, "VALIDATION_ERROR", f"第 {idx} 条：数据格式不正确")
         try:
-            prepared.append(_prepare_new_task(conn, item))
+            prepared.append(_prepare_new_task(conn, item, actor))
         except AppError as exc:
             raise AppError(exc.status_code, exc.code, f"第 {idx} 条：{exc.message}")
     created: list[dict] = []
@@ -1290,7 +1290,7 @@ def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
     return {"items": created, "count": len(created)}
 
 
-def _prepare_new_task(conn, data: dict) -> dict:
+def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
     """校验建单字段并解析审核人，返回入库所需的规范值（不写库）。"""
     title = _clean_text(data.get("title"), "事项标题", max_len=120)
     description = _clean_text(data.get("description"), "事项描述", required=False, max_len=2000)
@@ -1315,7 +1315,7 @@ def _prepare_new_task(conn, data: dict) -> dict:
         except (TypeError, ValueError):
             raise AppError(422, "VALIDATION_ERROR", "来源纪要文件无效")
         f = conn.execute("SELECT * FROM files WHERE id = ?", (source_file_id,)).fetchone()
-        if not f or f["purpose"] != "minutes":
+        if not f or f["purpose"] != "minutes" or not _can_access_file(conn, actor, dict(f)):
             raise AppError(422, "VALIDATION_ERROR", "来源纪要文件无效")
     else:
         source_file_id = None
@@ -1721,6 +1721,9 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         if action in ("amend","reassign_reviewer","transfer") and signatures.participants(conn,task_id):
             if helper_ids_update is not None or any(k in updates for k in ("reviewer_id","owner_dept_id","assignee_id","title","description")):
                 raise AppError(409,"SIGN_ACTIVE","签批期间请先退回或撤回签批，再调整事项或责任人")
+        if task["type_name"] == "年度专项" and (stage != new_stage or action == "transfer"):
+            conn.execute("""UPDATE notifications SET status='cancelled',last_error='stage_changed'
+                WHERE task_id=? AND kind='remind_regular' AND status IN ('pending','failed')""",(task_id,))
         if stage != new_stage:
             signatures.clear(conn,task_id)
         new_version = task["version"] + 1

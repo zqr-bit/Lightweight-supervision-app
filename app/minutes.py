@@ -101,7 +101,16 @@ def _read_pdf(content: bytes) -> str:
         pages = [(page.extract_text() or "") for page in reader.pages]
     except Exception as exc:  # pypdf 抛出的异常类型较多，统一提示
         raise ExtractError(f"PDF 文件解析失败：{exc}")
-    return "\n".join(pages)
+    # 去除各页重复的短页眉，保留行号；不删除带责任人或办理动作的正文。
+    lines = [page.splitlines() for page in pages]
+    if len(lines) > 1 and all(lines):
+        header = lines[0][0].strip()
+        if (0 < len(header) <= 40 and all(part[0].strip() == header for part in lines)
+                and not _ASSIGN_RE.search(header) and not re.search(r"[，。；：]", header)
+                and not any(k in header for k in ACTION_KEYWORDS)):
+            for part in lines[1:]:
+                part[0] = ""
+    return "\n".join("\n".join(part) for part in lines)
 
 
 def read_text(filename: str, content: bytes) -> str:
@@ -175,6 +184,10 @@ def parse_deadline(text: str, meeting_date: date | None) -> date | None:
         if due and due != meeting_date:
             return due
         return None
+    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月底", text)
+    if m:
+        y, mo = map(int, m.groups())
+        return date(y, mo, calendar.monthrange(y, mo)[1]) if _valid(y, mo, 1) else None
     m = _MONTH_END_RE.search(text)
     if m:
         month = int(m.group(1))
@@ -249,9 +262,19 @@ def parse_responsible_units(text: str) -> tuple[str | None, list[str]]:
             if _UNIT_SUFFIX_RE.search(lead_name):
                 owner_name = lead_name
     for m in _HELPER_RE.finditer(text):
-        helper = _clean_unit_name(m.group(1))
-        if helper and helper != owner_name and helper not in helpers:
-            helpers.append(helper)
+        # 并列协办单位可能只有最后一个带“协办”，列席、参加不算协办。
+        group = [_clean_unit_name(m.group(1))]
+        before = text[:m.start()].rstrip()
+        if _UNIT_SUFFIX_RE.search(group[0]):
+            while before.endswith("、"):
+                prev = re.search(r"([\u4e00-\u9fffA-Za-z0-9]{2,20})\s*、$", before)
+                if not prev or not _UNIT_SUFFIX_RE.search(prev.group(1)):
+                    break
+                group.insert(0, _clean_unit_name(prev.group(1)))
+                before = before[:prev.start()].rstrip()
+        for helper in group:
+            if helper and helper != owner_name and helper not in helpers:
+                helpers.append(helper)
     return owner_name, helpers
 
 
@@ -307,7 +330,9 @@ def detect_owner_helpers(
 def suggest_type(text: str, source_name: str, type_ids: dict[str, int]) -> tuple[int | None, str]:
     """根据纪要名称（优先）与待办句内容关键词建议事项类型。"""
     name = ""
-    if "挂牌" in source_name or "督办" in source_name:
+    if "年度专项" in text and "挂牌" not in text + source_name:
+        name = "年度专项"
+    elif "挂牌" in source_name or "督办" in source_name:
         name = "挂牌"
     elif "周" in source_name:
         name = "周度"
@@ -355,6 +380,14 @@ def derive_title(text: str) -> str:
             cleaned.append(p2)
     if not cleaned:
         return text[:28].rstrip("，,。；;")
+    # 背景、趋势和问题描述后面的办理动作更适合作为标题。
+    if len(cleaned) > 1 and cleaned[0].startswith(("结合", "对照", "根据", "依据")):
+        cleaned = cleaned[1:]
+    if cleaned[0].endswith(("方面", "趋势", "问题", "背景")):
+        for i, clause in enumerate(cleaned[1:], 1):
+            if clause.startswith(ACTION_KEYWORDS + ("完善", "督促", "强化", "建立", "派驻")):
+                cleaned = cleaned[i:]
+                break
     title = cleaned[0]
     if len(title) < 8 and len(cleaned) > 1 and len(title) + len(cleaned[1]) <= 30:
         title = title + "，" + cleaned[1]
@@ -413,6 +446,7 @@ def _normalize_lines(text: str) -> list[tuple[int, str]]:
         )
         starts_new = bool(
             _is_heading(line)
+            or re.match(r"^(?:会议)?(?:时间|日期|地点|主持人|参会部门)[：:]", prev)
             or _is_numbered_item(line)
             or line.endswith("：")
             or not prev_incomplete
@@ -496,7 +530,11 @@ def _split_items(text: str) -> list[tuple[int, str]]:
 
 def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
     """从纪要文件提取候选项。识别失败抛 ExtractError；无候选返回空列表。"""
-    text = read_text(filename, content)
+    return extract_text_candidates(conn, filename, read_text(filename, content))
+
+
+def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
+    """共用同一份文本生成原文预览与候选事项。"""
     if not text or not text.strip():
         raise ExtractError("未能从文件中读取到文本内容（可能为扫描件），请手工录入或后续接入 OCR")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -531,6 +569,18 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
         excerpt = f"第 {line_no} 行：{body[:90]}{'…' if len(body) > 90 else ''}"
         helper_names = [dept_by_id[h]["name"] for h in helper_ids]
         due_on = deadline.isoformat() if deadline else None
+        review = []
+        if not owner_id:
+            review.append("主办待匹配" + ("（" + owner_name + "）" if owner_name else ""))
+        for name in _helper_names:
+            if _UNIT_SUFFIX_RE.search(name) and not _match_dept_name(name, lookup):
+                review.append("协办待匹配（" + name + "）")
+        if not deadline:
+            review.append("截止日期待确认")
+        if not meeting_date:
+            review.append("会议日期待确认")
+        if review and confidence == "high":
+            confidence = "medium"
         confidence_label = {"high": "高", "medium": "中", "low": "低"}[confidence]
         source = meeting_name or filename
         candidates.append({
@@ -545,6 +595,8 @@ def extract_candidates(conn, filename: str, content: bytes) -> list[dict]:
             "due_on": due_on,
             "suggested_due_on": due_on,
             "owner_dept_id": owner_id,
+            "source_owner": owner_name,
+            "review_hints": review,
             "owner_dept_name": dept_by_id[owner_id]["name"] if owner_id else None,
             "helper_dept_ids": helper_ids,
             "helper_names": helper_names,

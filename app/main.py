@@ -843,18 +843,17 @@ def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict 
     f = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
     if not f or f["purpose"] != "minutes":
         raise AppError(404, "FILE_NOT_FOUND", "纪要文件不存在")
-    path = db.stored_file_path(f["storage_key"])
-    if not path:
-        raise AppError(404, "FILE_NOT_FOUND", "文件已丢失")
-    content = path.read_bytes()
+    authorized = workflow.get_file_for_user(conn, user, file_id)
+    content = Path(authorized["path"]).read_bytes()
     try:
-        candidates = minutes.extract_candidates(conn, f["name"], content)
+        text = minutes.read_text(f["name"], content)
+        candidates = minutes.extract_text_candidates(conn, f["name"], text)
     except minutes.ExtractError as exc:
         raise AppError(422, "EXTRACT_FAILED", str(exc))
-    note = "本地规则提取（演示版），结果需人工核对；正式版将对接纪要解析服务。"
+    note = "对照原文人工核对。可直接修改、补录或取消勾选，确认后仅派发所选事项。"
     if not candidates:
         note = "未识别到明确的待办事项，请手工录入。"
-    return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note}
+    return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note, "source_text": text}
 
 
 @app.post("/api/v1/tasks")
