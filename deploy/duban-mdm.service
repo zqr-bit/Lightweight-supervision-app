@@ -1,0 +1,20 @@
+[Unit]
+Description=Duban weekly personnel and organization directory
+Requires=duban-pg.service
+After=duban-pg.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/duban/mdm.env
+
+[Service]
+Type=oneshot
+User=duban_user
+WorkingDirectory=/opt/duban
+EnvironmentFile=/etc/duban/env
+EnvironmentFile=/etc/duban/mdm.env
+ExecStart=/opt/duban/venv/bin/python -B -m app.mdm --apply
+TimeoutStartSec=25min
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077

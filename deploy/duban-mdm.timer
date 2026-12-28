@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Duban directory every Monday at 02:00 in Shanghai
+
+[Timer]
+OnCalendar=Mon *-*-* 02:00:00 Asia/Shanghai
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

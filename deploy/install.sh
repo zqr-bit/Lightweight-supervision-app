@@ -21,7 +21,7 @@ done
 for account in duban_user duban_pg; do
     if getent passwd "$account" || getent group "$account"; then fail "Occupied $account"; fi
 done
-for unit in duban.service duban-pg.service duban-reminders.service duban-reminders.timer duban-org.service duban-org.timer; do
+for unit in duban.service duban-pg.service duban-reminders.service duban-reminders.timer duban-org.service duban-org.timer duban-mdm.service duban-mdm.timer; do
     [[ -f "$source_dir/$unit" ]] || fail "Missing unit $unit"
     [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || fail "Occupied $unit"
 done
@@ -77,6 +77,7 @@ install -m 0644 "$source_dir/duban.service" /etc/systemd/system/duban.service
 install -m 0644 "$source_dir/duban-reminders.service" /etc/systemd/system/duban-reminders.service
 install -m 0644 "$source_dir/duban-reminders.timer" /etc/systemd/system/duban-reminders.timer
 install -m 0644 "$source_dir/duban-org.service" "$source_dir/duban-org.timer" /etc/systemd/system/
+install -m 0644 "$source_dir/duban-mdm.service" "$source_dir/duban-mdm.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now duban.service
 curl --noproxy '*' -fsS --retry 12 --retry-delay 1 --retry-connrefused http://127.0.0.1:18081/healthz

@@ -4,9 +4,9 @@
 
 ## 配置与执行
 
-1. 从两名已核对的在职账号取得准确 UserID。将 MDM_PILOTS 配置成两个以英文逗号分隔的 UserID，同时配置 MDM_BASE_URL（HTTPS 根地址）、MDM_USER、MDM_PASSWORD。只可使用受限服务器环境文件。避免将密码、员工明细或账号名单提交到仓库。
+1. 从两名已核对的在职账号取得准确 UserID。将 MDM_PILOTS 配置成两个以英文逗号分隔的 UserID，将 MDM_PILOTS 写入 /etc/duban/env。将 MDM_BASE_URL（HTTPS 服务根地址）、MDM_USER、MDM_PASSWORD 单独保存到仅 root 可读的 /etc/duban/mdm.env。只可使用受限服务器环境文件。避免将密码、员工明细或账号名单提交到仓库。
 2. 先备份督办库，部署并重启应用，启动时会创建中台表。保持企微可见范围为两名成员，关闭原企微通讯录同步及自动发信定时器。试用配置存在时禁止企微全量覆盖。移除全部中台配置会恢复旧版模式，不能作为停止同步的方式。
-3. 在应用的运行目录、相同的服务身份和环境下执行 python -m app.mdm 验证数据。默认不写入。核对后使用 python -m app.mdm --apply 事务更新。此命令只更新中台名册，不发送消息。未部署独立定时器。
+3. 在应用的运行目录、相同的服务身份和环境下执行 python -m app.mdm 验证数据。默认不写入。核对后使用 python -m app.mdm --apply 事务更新。此命令只更新中台名册，不发送消息。部署 deploy/duban-mdm.service 和 deploy/duban-mdm.timer 后，先核对 /etc/duban/mdm.env 和首次手动同步结果。北京时间每周一 02:00 更新，关机错过时补跑。缺少 mdm.env 时跳过同步。修改 mdm.env 后下次任务自动读取，无需重启网站。
 4. 更新前检查两位试用成员仍在职、账号与姓名匹配、应用现有活跃账号集合不变。失败保留历史快照。发现离职须及时在企微和督办停用账号，不能依赖上次快照自动撤权。
 
 ## 数据口径
