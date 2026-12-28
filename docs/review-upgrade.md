@@ -68,3 +68,26 @@ GROUP BY t.stage;
 指派待办和更正通知在发送时按事项和收件人合并，保留指派入口与重试时间。已发记录不变。首次同步、管理员交接及定时器启用顺序见 deploy/README.md。若通讯录遗漏所有现有管理员，系统会记录 org_visibility_hold 并暂缓定时发信，下一次成功同步自动解除。
 
 隔离回归命令为 `python -m pytest -q tests/test_fourth_review.py`。
+
+## 由 2dc0cd5 升级
+
+本轮不改表。升级时先停两个定时器并等在途任务结束，程序与模板一并更新。隔离试用只用合成事项和获准收件人，不要直接触发含真实待发消息的旧队列。
+
+- 发信任务在扫描前、扫描后、每条队列记录的写事务内检查同步暂停标记和生产管理员。每条发送与通讯录同步共用写锁。暂停提交后不再发起下一次调用，已经发起的请求无法撤回。未处理记录的状态、次数和重试时间保持不变。
+- 旧退回和进度确认按事件编号核对当前办理轮次。项目发生实质变更或转交经办人后，旧提示仅留在历史中。仅改期或明确订正错字不改变本轮要求。已经送达的消息不会自动撤回。
+- 首次联调先关闭定时器，人工同步并核对管理员与部门负责人。仅在队列全部属于测试范围时，手动执行并比对消息、事项链接和接收人。若页面提示暂停，核对原因，恢复授权并重新同步，再刷新状态。
+
+下方只读查询可统计升级前仍排队的旧回执。请在核对时点运行，勿直接删除队列。它仅统计可由事件编号定位的旧轮次回执。
+
+```sql
+SELECT n.kind, n.status, COUNT(*) AS previous_round
+FROM notifications n
+JOIN events e ON e.task_id=n.task_id
+ AND n.dedup_key='evt:' || e.id || ':' || n.kind || ':' || n.recipient_id
+WHERE n.kind IN ('rejected','progress_confirmed')
+ AND n.status IN ('pending','failed')
+ AND EXISTS (SELECT 1 FROM task_rounds r WHERE r.task_id=e.task_id AND r.event_id>e.id)
+GROUP BY n.kind, n.status;
+```
+
+运行 `python -m pytest -q tests/test_fifth_review.py` 验证暂停、恢复及当前轮次。SQLite 和 PostgreSQL 均使用临时测试数据，不在生产库执行复现脚本。

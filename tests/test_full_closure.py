@@ -449,16 +449,16 @@ def test_pending_reject_survives_amend_and_reassign(conn):
     tid = build_task(conn, "dept_review")
     step(conn, tid, "liqiang", "reject", dt(2026, 11, 16, 10, 0), notify=False, note="缺少验收结论。")
 
-    # 管理员更正标题：不消除退回状态，经办人 / 审核人收到更正说明
+    # 仅订正错别字不重启办理，经办人 / 审核人收到更正说明
     step(conn, tid, "zhangwei", "amend", dt(2026, 11, 16, 11, 0), notify=True,
-         payload={"title": "更正后的标题"}, note="补充标题信息")
+         payload={"title": "闭环测试事宜", "correction_only":True}, note="订正标题")
     amended = notes(conn, tid, "task_amended")
     assert {(n["recipient_id"], path_of(n["link"])) for n in amended} == {
         ("liqiang", f"/tasks/{tid}"),
         ("wangfang", f"/tasks/{tid}/fill?mode=close"),
     }
     d = detail_of(conn, tid, "wangfang")
-    assert d["title"] == "更正后的标题"
+    assert d["title"] == "闭环测试事宜"
     assert d["stage"] == "working" and d["reject_pending"] is True
     assert d["latest_reject"]["note"] == "缺少验收结论。"
     assert d["fill_mode"] == "close"
@@ -484,27 +484,27 @@ def test_pending_reject_survives_amend_and_reassign(conn):
     assert dc["stage"] == "working" and dc["reject_pending"] is True and dc["allowed_actions"] == []
 
 
-def test_pending_reject_survives_transfer_to_new_assignee(conn):
+def test_transfer_preserves_rejection_in_history_only(conn):
     tid = build_task(conn, "dept_review")
     step(conn, tid, "liqiang", "reject", dt(2026, 11, 16, 10, 0), notify=False, note="缺少验收结论。")
     conn.execute("UPDATE users SET active = 0 WHERE userid = 'wangfang'")
 
-    # 停用经办人后管理员转交给陈杰：按待补充的闭环模式通知与落地
+    # 停用后转交重启办理。新经办人可查之前的材料，默认按本轮要求填报。
     step(conn, tid, "zhangwei", "transfer", dt(2026, 11, 16, 13, 0), notify=True, assignee_id="chenjie")
     row = workflow.get_task_row_or_404(conn, tid)
     assert row["assignee_id"] == "chenjie" and row["stage"] == "working"
     assigned = notes(conn, tid, "assigned")[-1]
     assert assigned["recipient_id"] == "chenjie"
     assert "经办人已调整为 陈杰" in assigned["content"]
-    assert path_of(assigned["link"]) == f"/tasks/{tid}/fill?mode=close"
+    assert path_of(assigned["link"]) == f"/tasks/{tid}/fill?mode=progress"
 
     d = detail_of(conn, tid, "chenjie")
-    assert d["reject_pending"] is True and d["fill_mode"] == "close"
-    assert d["latest_reject"]["note"] == "缺少验收结论。"
-    assert d["my_action"]["action"] == "submit_close" and d["my_action"]["label"] == "补充材料"
+    assert not d["reject_pending"] and d["fill_mode"] == "progress"
+    assert d["latest_reject"] is None and d["previous_reject"]
+    assert any(e["note"]=="缺少验收结论。" for e in d["events"])
+    assert d["my_action"]["action"] == "report" and d["my_action"]["label"] == "填报进度"
     home = workflow.home_data(conn, workflow.user_context(conn, "chenjie"), today=TODAY)
-    rej = [r for r in home["rejects"] if r["id"] == tid][0]
-    assert rej["action_label"] == "去补充" and rej["href"] == f"/tasks/{tid}/fill?mode=close"
+    assert all(r["id"] != tid for r in home["rejects"])
 
     # 停用账号无法再登录 / 调用接口
     with pytest.raises(workflow.AppError) as ei:

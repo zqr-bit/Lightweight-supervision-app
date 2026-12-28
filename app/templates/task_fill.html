@@ -40,7 +40,7 @@
       {% endif %}
       {% if task.latest_reject %}
       <div class="inline-warn">
-        <strong>{{ "变更前退回记录" if task.previous_reject else "已被退回" }}</strong> · {{ task.latest_reject.note }}
+        <strong>已被退回</strong> · {{ task.latest_reject.note }}
         <span class="warn-meta">{{ task.latest_reject.actor_name }} · {{ task.latest_reject.time_text }}</span>
       </div>
       {% endif %}
@@ -118,7 +118,7 @@
       <div class="panel-head"><h2 class="panel-title">最近办理</h2></div>
       <div class="panel-body">
         <ol class="timeline timeline-compact">
-          {% for e in task.events|reverse %}
+          {% for e in task.events|reverse if e.id >= task.round_id %}
           {% if loop.index <= 5 %}
           <li class="tl-item tl-{{ e.action }}">
             <span class="tl-date">{{ e.date_text }} · {{ e.actor_name }}</span>

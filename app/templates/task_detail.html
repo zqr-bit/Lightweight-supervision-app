@@ -53,7 +53,7 @@
             <span class="tl-date">{{ e.date_text }}</span>
             <div class="tl-body">
               <div class="tl-head">
-                <span class="tl-action">{{ e.action_label }}</span>
+                <span class="tl-action">{{ e.action_label }}{% if e.id < t.round_id %} · 变更前{% endif %}</span>
                 <span class="tl-meta">{{ e.actor_name }}{% if e.actor_position %} · {{ e.actor_position }}{% endif %}</span>
               </div>
               {% if e.note %}<p class="tl-note">{{ e.note }}</p>{% endif %}
@@ -88,7 +88,7 @@
         {% endif %}
         {% if t.latest_reject %}
         <div class="inline-warn">
-          <strong>{{ "变更前退回记录" if t.previous_reject else "已退回" }}</strong> · {{ t.latest_reject.note }}
+          <strong>已退回</strong> · {{ t.latest_reject.note }}
           <span class="warn-meta">{{ t.latest_reject.actor_name }} · {{ t.latest_reject.time_text }}</span>
         </div>
         {% endif %}

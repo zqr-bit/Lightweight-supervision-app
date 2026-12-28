@@ -479,7 +479,7 @@ def related_clause(conn, user: dict) -> tuple[str, list]:
 
 
 CLOSE_REJECT_STAGES = ("dept_review", "final_review")
-# 不改变“退回待补充”状态的说明类动作：管理员更正、改派审核人、转交经办人
+# 同轮内忽略说明类动作，实质变更的轮次分界由 task_rounds 决定。
 NEUTRAL_MODE_ACTIONS = ("directory_change", "amend", "reassign_reviewer", "transfer")
 
 
@@ -497,7 +497,7 @@ def fill_href(task_id: int, last_event: dict | None) -> str:
 def pending_reject_event(mode_event: dict | None, stage: str) -> dict | None:
     """当前是否仍处于“退回待补充”：最近一条推进类事件为退回，且事项未销号、未作废。
 
-    更正、改派审核人、转交不会消除退回状态，避免管理员更正后经办人看不到退回原因或默认进入错误的填报模式。
+    调用者仅传入本轮推进事件。仅改期、订正错字和改派审核人不会重启办理。
     """
     if not mode_event or stage in TERMINAL_STAGES:
         return None
@@ -768,7 +768,7 @@ def _last_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
 
 
 def _last_meaningful_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
-    """每个事项最近一条推进类事件（忽略更正、改派审核人、转交等说明类动作）。"""
+    """每个事项当前办理轮次的最近一条推进类事件。"""
     out: dict[int, dict] = {}
     if not task_ids:
         return out
@@ -779,6 +779,8 @@ def _last_meaningful_events_map(conn, task_ids: list[int]) -> dict[int, dict]:
             WHERE e.id IN (
                 SELECT MAX(e2.id) FROM events e2
                 WHERE e2.task_id IN ({ph}) AND e2.action NOT IN ({skip})
+                  AND NOT EXISTS (SELECT 1 FROM task_rounds r
+                                  WHERE r.task_id=e2.task_id AND r.event_id>=e2.id)
                 GROUP BY e2.task_id
             )""",
         [*task_ids, *NEUTRAL_MODE_ACTIONS],
@@ -941,11 +943,7 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
         raise AppError(403, "FORBIDDEN", "你没有权限查看该事项")
     events = list_events(conn, task_id)
     last_event = events[-1] if events else None
-    mode_event = None
-    for e in reversed(events):
-        if e["action"] not in NEUTRAL_MODE_ACTIONS:
-            mode_event = e
-            break
+    mode_event = _last_meaningful_events_map(conn,[task_id]).get(task_id)
     pending_reject = pending_reject_event(mode_event, task["stage"])
     t = decorate_task(task, helpers, last_event, user, today, pending_reject)
     t["events"] = events
@@ -965,8 +963,9 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
             }
             break
     t["latest_note"] = latest_note
-    # 当前有效的退回（最近一条推进类事件为退回且事项未终结；更正 / 改派 / 转交后仍保持）
-    t["previous_reject"] = bool(pending_reject and pending_reject["id"] < t["round_id"])
+    # Keep prior requirements only in the event history.
+    t["previous_reject"] = not pending_reject and any(
+        e["action"]=="reject" and e["id"] < t["round_id"] for e in events)
     t["latest_reject"] = None
     if pending_reject:
         le = pending_reject
@@ -1255,6 +1254,19 @@ def notify_helpers(conn,tid,recipients,eid,now):
             link=link,dedup_key=f"evt:{eid}:helper_notice:{uid}",now=now)
 
 
+def feedback_line(action, actor_name, note, from_stage):
+    if action == "confirm_progress":
+        return f"{actor_name} 已确认进度，请继续推进。"
+    excerpt = (note or "").strip()
+    if len(excerpt) > 80:
+        excerpt = excerpt[:80] + "…"
+    if excerpt and excerpt[-1] not in "。！？.!?…":
+        excerpt += "。"
+    if from_stage in CLOSE_REJECT_STAGES:
+        return f"闭环材料被退回：{excerpt}请补充后重新提交。"
+    return f"填报进度被退回：{excerpt}请补充后重新填报。"
+
+
 def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name: str,
                       now: datetime, note: str = "", new_assignee: str | None = None,
                       assignee_changed: bool = False) -> None:
@@ -1285,8 +1297,9 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
         send(task["assignee_id"], "assigned", f"事项经办人已调整为 {new_assignee}，请按期填报进度。")
     elif action == "report":
         send(task["reviewer_id"], "progress_todo", f"{actor_name} 已填报工作进度，请确认。")
-    elif action == "confirm_progress":
-        send(task["assignee_id"], "progress_confirmed", f"{actor_name} 已确认进度，请继续推进。")
+    elif action in ("confirm_progress","reject"):
+        kind = "progress_confirmed" if action=="confirm_progress" else "rejected"
+        send(task["assignee_id"],kind,feedback_line(action,actor_name,note,(last_event or {}).get("from_stage")))
     elif action == "submit_close":
         send(task["reviewer_id"], "dept_review_todo", f"{actor_name} 已提交闭环申请及证明附件，请审核。")
     elif action == "approve_dept":
@@ -1295,17 +1308,6 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
     elif action == "approve_final":
         send(task["assignee_id"], "closed_notice", "已复核通过并正式销号。")
         send(task["reviewer_id"], "closed_notice", "已复核通过并正式销号。")
-    elif action == "reject":
-        excerpt = (note or "").strip()
-        if len(excerpt) > 80:
-            excerpt = excerpt[:80] + "…"
-        if excerpt and excerpt[-1] not in "。！？.!?…":
-            excerpt += "。"
-        from_stage = (last_event or {}).get("from_stage")
-        if from_stage in CLOSE_REJECT_STAGES:
-            send(task["assignee_id"], "rejected", f"闭环材料被退回：{excerpt}请补充后重新提交。")
-        else:
-            send(task["assignee_id"], "rejected", f"填报进度被退回：{excerpt}请补充后重新填报。")
     elif action == "reassign_reviewer":
         send(task["reviewer_id"], "reviewer_reassigned", "您已被指定为该事项审核人，请按当前阶段办理。")
     elif action == "amend":
@@ -1961,6 +1963,10 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                    WHERE task_id=? AND kind IN ('remind_regular','remind_upcoming','remind_overdue')
                    AND status IN ('pending','failed')""", (task_id,)
             )
+        if restart:
+            conn.execute("""UPDATE notifications SET status='cancelled', last_error='assignment_changed'
+                WHERE task_id=? AND kind IN ('rejected','progress_confirmed')
+                  AND status IN ('pending','failed')""",(task_id,))
         if restart or "title" in updates:
             # Release only open slots. Keep prior cancellation reasons and sent history intact.
             conn.execute("""UPDATE notifications SET status='cancelled', last_error='assignment_changed',

@@ -236,10 +236,16 @@
     <div class="inline-info">
       提醒任务会先按各事项类型的提醒规则生成“定期填报提醒 / 临期预警 / 逾期提醒”（同一提醒不会重复生成），再发送所有待发与失败待重试的消息；事项复核销号后其未发出的提醒自动取消（销号即停）。生产环境由定时任务每 5 分钟执行 <code>python -m app.jobs reminders</code>。
     </div>
-    <div class="form-actions">
-      <button type="button" class="btn btn-primary" id="runRemindersBtn">立即执行提醒任务</button>
+    <div class="inline-warn" id="reminderHold" role="status" {% if not delivery_block %}hidden{% endif %}>
+      <strong id="holdTitle">已暂停发信</strong>
+      <p id="holdReason">{{ delivery_block or '' }}</p>
+      <p id="holdProgress" hidden></p>
+      <a href="/admin/config?tab=notifications" class="text-link">恢复后刷新状态</a>
     </div>
-    <div class="inline-success" id="reminderResult" hidden></div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary" id="runRemindersBtn" {% if delivery_block %}disabled{% endif %}>立即执行提醒任务</button>
+    </div>
+    <div class="inline-success" id="reminderResult" role="status" hidden></div>
     <div class="inline-error" id="reminderError" hidden role="alert"></div>
   </div>
 </section>
@@ -428,10 +434,30 @@
       DB.setBusy(runBtn, true, '正在执行…');
       try {
         var r = await DB.api('POST', '/api/v1/jobs/reminders', {});
-        var channel = r.provider === 'wecom' ? '企业微信' : (r.provider === 'mock' ? '本地模拟发送（写入 message_log.jsonl）' : '未配置通道');
-        okEl.textContent = '已执行：扫描在办事项 ' + r.scanned + ' 项，新生成提醒 ' + r.planned + ' 条；本次发送 ' + r.sent + ' 条，失败 ' + r.failed + ' 条，取消 ' + r.cancelled + ' 条；发送通道：' + channel + '。页面即将刷新…';
+        const counts = ['scanned','planned','sent','failed','cancelled','skipped'];
+        const complete = r && counts.every(k => Number.isInteger(r[k]) && r[k] >= 0);
+        const progress = complete ? '扫描 ' + r.scanned + ' 项，新增提醒 ' + r.planned +
+          ' 条。已发送 ' + r.sent + ' 条，失败 ' + r.failed + ' 条，取消 ' + r.cancelled +
+          ' 条，跳过 ' + r.skipped + ' 条。' : '';
+        if (r && r.blocked) {
+          const partial = r.phase === 'interrupted';
+          document.getElementById('holdTitle').textContent = partial ? '发送中途暂停' :
+            (r.phase === 'before_send' ? '扫描后暂停，尚未发送' : '已暂停发信，本次未执行');
+          document.getElementById('holdReason').textContent = r.blocked;
+          const detail = document.getElementById('holdProgress');
+          detail.textContent = progress;
+          detail.hidden = !complete || r.phase === 'before_scan';
+          document.getElementById('reminderHold').hidden = false;
+          DB.setBusy(runBtn, false);
+          runBtn.disabled = true;
+          return;
+        }
+        if (!complete) throw new Error('执行结果不完整，请刷新后查看消息记录。');
+        const channel = r.provider === 'wecom' ? '企业微信' : r.provider === 'mock' ? '本地模拟' : '未配置通道';
+        okEl.className = r.failed ? 'inline-warn' : 'inline-success';
+        okEl.textContent = channel + ' · ' + progress;
         okEl.hidden = false;
-        setTimeout(function () { location.href = '/admin/config?tab=notifications'; }, 1400);
+        if (!r.failed) setTimeout(function () { location.href = '/admin/config?tab=notifications'; }, 3000);
       } catch (e) {
         DB.showError(errEl, e.message || '执行失败');
       }

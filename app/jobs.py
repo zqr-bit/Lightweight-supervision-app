@@ -357,6 +357,19 @@ def _refresh_content(conn,n,task,line,link):
 def _refresh_event(conn, n, task):
     """Match unsent action messages to the current recipient, stage and task."""
     kind, rid, tid = n["kind"], n["recipient_id"], task["id"]
+    if kind in ("rejected","progress_confirmed"):
+        if task["stage"]!="working" or rid!=task["assignee_id"] or not task["assignee_active"]:
+            return False
+        # Old queues may predate cancellation on restart. Require the originating event
+        # to still be the latest business event in this work round.
+        event = workflow._last_meaningful_events_map(conn,[tid]).get(tid)
+        action = "reject" if kind=="rejected" else "confirm_progress"
+        if (not event or event["action"]!=action or
+                n["dedup_key"]!=f"evt:{event['id']}:{kind}:{rid}"):
+            return False
+        line = workflow.feedback_line(action,event["actor_name"],event["note"],event["from_stage"])
+        link = workflow.notification_link(conn,task,rid,kind)
+        return _refresh_content(conn,n,task,line,link)
     if kind not in ("assign_todo","assigned","task_amended","helper_notice"):
         return True
     if task["stage"] in workflow.TERMINAL_STAGES:
@@ -424,6 +437,15 @@ def _refresh_event(conn, n, task):
     return target is n
 
 
+def delivery_block(conn):
+    """Read from the same database as the current queue transaction."""
+    if conn.execute("SELECT 1 FROM app_settings WHERE key='org_visibility_hold'").fetchone():
+        return "通讯录遗漏管理员，请核对企微可见范围并重新同步后再发送消息。"
+    if not config.DEV_MODE and not workflow.list_active_admins(conn):
+        return "当前没有可用管理员，请先恢复管理员授权并核对部门负责人。"
+    return None
+
+
 def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dict:
     """发送待发/失败待重试的消息。
 
@@ -433,6 +455,10 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
     """
     now = now or now_bj()
     summary = {"sent": 0, "failed": 0, "cancelled": 0, "skipped": 0}
+    # A directory change may also have committed while the reminder scan was running.
+    reason = delivery_block(conn)
+    if reason:
+        return {**summary, "blocked":reason, "phase":"before_send"}
     rows = conn.execute(
         """SELECT id FROM notifications
            WHERE status IN ('pending', 'failed') AND (next_try_at IS NULL OR next_try_at <= ?)
@@ -441,6 +467,12 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
     ).fetchall()
     for r in rows:
         with db.tx(conn):
+            # db.tx serializes with sync_org (BEGIN IMMEDIATE / PG advisory lock).
+            # Keep that lock through this one send, releasing it between messages.
+            reason = delivery_block(conn)
+            if reason:
+                summary.update(blocked=reason, phase="interrupted" if any(summary.values()) else "before_send")
+                break
             n_row = conn.execute("SELECT * FROM notifications WHERE id = ?", (r["id"],)).fetchone()
             if not n_row:
                 continue
@@ -519,10 +551,10 @@ def run_reminders(now: datetime | None = None) -> dict:
     now = now or now_bj()
     conn = db.get_conn()
     try:
-        if conn.execute("SELECT 1 FROM app_settings WHERE key='org_visibility_hold'").fetchone():
-            return {"blocked":"通讯录遗漏管理员，请核对可见范围并重新同步后再发送消息"}
-        if not config.DEV_MODE and not workflow.list_active_admins(conn):
-            return {"blocked":"当前没有可用管理员，请先完成授权并核对部门负责人"}
+        reason = delivery_block(conn)
+        if reason:
+            return {"now":to_iso(now), "blocked":reason, "phase":"before_scan", "scanned":0,
+                    "planned":0, "sent":0, "failed":0, "cancelled":0, "skipped":0}
         gen = generate_reminders(conn, now)
         disp = dispatch_pending(conn, now)
         return {"now": to_iso(now), **gen, **disp}

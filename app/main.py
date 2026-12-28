@@ -789,6 +789,7 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         "admins": [dict(r) for r in admin_rows],
         "transfers": _config_transfers(conn, user),
         "notifications": _config_notifications(conn),
+        "delivery_block": jobs.delivery_block(conn) if tab=="notifications" else None,
         "dev_mode": config.DEV_MODE,
     })
     return render(request, "admin_config.html", ctx)
