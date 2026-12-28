@@ -55,6 +55,10 @@ def report(conn, access, day, dept, period):
     if dept is not None:
         data = workflow.compute_stats(conn, day, dept_id=dept, restrict_dept_ids=access["ids"],
             since=day.replace(month=1,day=1) if period=="year" else None, matrix=True)
+    if not data["by_type"]:
+        data["by_type"] = [dict(workflow._acc_finalize(workflow._empty_acc()),
+                                type_id=t["id"], name=t["name"])
+                           for t in workflow.list_task_types(conn) if t["active"]]
     return dict(scope_label=access["label"], totals=data["totals"], departments=data["by_dept"],
                 groups=data["by_type"], choices=choices, selected=dept, period=period,
                 peak=max([1]+[d["expired"] for d in data["by_dept"]]), as_of=day.isoformat())

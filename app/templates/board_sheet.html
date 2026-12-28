@@ -1,0 +1,53 @@
+{% macro fmt(n) %}{{ '%.1f%%'|format(n) if n is not none else '—' }}{% endmacro %}
+<div class="sheet-scroll">
+<div class="sheet">
+  <div class="s-left">
+    <h2><i></i><span>{{ '年累整体管理' if period=='year' else '历年累计管理' }}<b>{{ t.tasks }}项</b>，  已到期<b>{{ t.expired }}项</b>，  整体闭环率<b>{{ pct(t.close_rate) }}</b></span></h2>
+    <div class="s-kpis">
+      {% for label,value,sub in [('到期事项',t.expired,'条'),('已闭环',t.closed,fmt(t.close_rate)),('如期闭环',t.on_time,fmt(t.on_time_rate)),('推进中',t.expired-t.closed,fmt((t.expired-t.closed)*100/t.expired if t.expired else none))] %}
+        <div>{{ label }}<strong>{{ value }}</strong>{{ sub }}</div>
+      {% endfor %}
+    </div>
+    <div class="s-notes">
+      <ul><li>闭环率 {{ fmt(t.close_rate) }}，如期闭环率 {{ fmt(t.on_time_rate) }}</li>
+      <li>分类闭环率　{% if not t.tasks %}暂无到期数据{% endif %}{% for g in groups if t.tasks %}{{ g.name }} {{ fmt(g.close_rate) }}{{ '，' if not loop.last }}{% endfor %}</li></ul>
+    </div>
+    <div class="s-chart">
+      <div class="s-titles"><b>•　已关闭/在推进事项数量</b><b>•　当前闭环率/如期闭环率</b></div>
+      {% for d in departments %}
+      <div class="s-row">
+        <span>{{ d.name }}</span>
+        <div class="s-volume">
+          <i style="width:{{ d.closed*87/peak }}%">{{ d.closed if d.closed }}</i>
+          <i style="width:{{ (d.expired-d.closed)*87/peak }}%">{{ d.expired-d.closed if d.expired>d.closed }}</i>
+          <em>{{ d.expired }}</em>
+        </div>
+        <span>{{ d.name }}</span>
+        <div class="s-rates">
+          {% for n in [d.close_rate,d.on_time_rate] %}<i style="width:{{ (n or 0)*0.73 }}%"><em>{{ pct(n) }}</em></i>{% endfor %}
+        </div>
+      </div>
+      {% else %}<div class="s-empty">当前范围暂无正式事项</div>{% endfor %}
+      <div class="s-legend"><div><i></i> 已关闭　<i></i> 推进中</div><div><i></i> 闭环率　<i></i> 如期闭环率</div></div>
+    </div>
+  </div>
+  <div class="s-right">
+    <ul><li>管理范围　{{ scope_label }}，{{ '本年' if period=='year' else '历年' }}截至 {{ as_of }} 发生的事项</li><li>达成进度　按统计日已到期事项计算，协办不重复计入</li></ul>
+    {% set l1 = groups|selectattr("name","in",["周度","月度","年度专项","年度"])|list %}
+    {% set ordered = l1 + (groups|rejectattr("name","in",["周度","月度","年度专项","年度"])|list) %}
+    <table class="s-class"><thead><tr>{% for title in ['分类','分类','总数','已关闭','如期关闭','超期关闭','闭环率','如期闭环率'] %}<th>{{ title }}</th>{% endfor %}</tr></thead>
+      <tbody>{% for g in ordered %}<tr>
+      {% if g in l1 %}{% if loop.first %}<td rowspan="{{ l1|length }}">L1</td>{% endif %}{% else %}<td>{{ 'L2' if g.name=='挂牌' else '—' }}</td>{% endif %}
+      <td>{{ g.name|replace('年度专项','年度') }}</td><td>{{ g.expired }}</td><td>{{ g.closed }}</td><td class="s-num">{{ g.on_time }}</td><td class="s-num">{{ g.overdue_closed }}</td>
+      {% for n in [g.close_rate,g.on_time_rate] %}<td class="{{ 's-red' if n is not none and n>=80 else ('s-amber' if n is not none and n>=60 else 's-green') if n is not none else '' }}">{{ fmt(n) }}</td>{% endfor %}</tr>{% endfor %}
+      </tbody>
+    </table>
+    <table class="s-matrix"><thead><tr><th>部门</th>{% for g in ordered|reverse %}<th>{{ g.name|replace('年度专项','年度') }}</th>{% endfor %}</tr></thead>
+      <tbody>{% for d in departments %}<tr><th>{{ d.name }}</th>
+      {% for g in ordered|reverse %}{% set c=d.cells.get(g.type_id) %}
+      {% if c and c.expired %}<td class="s-level{{ 4 if c.closed==c.expired else (3 if c.close_rate>=85 else (2 if c.close_rate>=60 else (1 if c.closed else 0))) }}">{{ c.closed }}/{{ c.expired }}<br>{{ pct(c.close_rate) }}</td>{% else %}<td>–</td>{% endif %}
+      {% endfor %}</tr>{% else %}<tr><td colspan="{{ ordered|length+1 }}">暂无正式事项</td></tr>{% endfor %}</tbody>
+    </table>
+  </div>
+</div>
+</div>

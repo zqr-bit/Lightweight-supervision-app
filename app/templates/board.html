@@ -1,12 +1,15 @@
 {% extends "base.html" %}
 {% block title %}经营看板 · {{ scope_label }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/board.css?v=2">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/board.css?v=3">{% endblock %}
 {% macro pct(v) -%}{{ ('%.1f'|format(v)).removesuffix('.0') ~ '%' if v is not none else '—' }}{%- endmacro %}
 {% block content %}
 {% set t=totals %}
 <div class="overview">
+  <input class="ov-radio" type="checkbox" id="compact">
+  <script>document.getElementById("compact").checked=window.matchMedia("(max-width: 980px)").matches;</script>
   <header class="ov-head">
     <div><h1>经营看板</h1><span>{{ scope_label }}{% for d in choices if selected==d.dept_id %} · {{ d.name }}{% endfor %}</span></div>
+    <label for="compact" class="ov-switch" aria-label="切换报表视图"></label>
     <details class="ov-filter" {{ 'open' if selected and not departments }}>
       <summary>{{ '年累计' if period=='year' else '历年累计' }}　截至 {{ as_of }} <span>筛选 ⌄</span></summary>
       <form action="/board" method="get">
@@ -23,6 +26,7 @@
     </details>
   </header>
 
+  {% include "board_sheet.html" %}
   <section class="ov-summary" aria-label="闭环概览">
     <div class="ov-main">
       <div class="ov-ring" aria-hidden="true" style="--rate:{{ t.close_rate or 0 }}%"></div>
