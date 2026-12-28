@@ -14,7 +14,7 @@ import re
 import zipfile
 from datetime import date
 
-from . import db
+from . import db, config
 
 
 class ExtractError(Exception):
@@ -203,7 +203,8 @@ def parse_deadline(text: str, meeting_date: date | None) -> date | None:
 
 
 def _load_dept_lookup(conn) -> tuple[list[tuple[str, int, str]], dict[int, dict]]:
-    rows = conn.execute(
+    from . import trial
+    rows = trial.catalog(conn)[0] if config.MDM_PILOTS is not None and not isinstance(conn, db.Rehearsal) else conn.execute(
         "SELECT dept_id, name, sort FROM departments WHERE active = 1 AND dept_id != 1 ORDER BY sort, dept_id"
     ).fetchall()
     lookup: list[tuple[str, int, str]] = []

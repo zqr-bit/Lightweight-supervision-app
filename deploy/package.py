@@ -10,6 +10,7 @@ files.extend((root / "deploy").glob("duban*.service"))
 files.extend((root / "deploy").glob("duban*.timer"))
 files.extend((root / "app").glob("*.py"))
 files.append(root / "app/postgres.sql")
+files.append(root / "app/schema.sql")
 for folder in ("static", "templates"):
     files.extend(f for f in (root / "app" / folder).rglob("*") if f.is_file())
 with tarfile.open(target, "w:gz") as archive:

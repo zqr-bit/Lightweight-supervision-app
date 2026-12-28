@@ -539,28 +539,34 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
     if not user["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可新建督办事项")
     types = [t for t in workflow.list_task_types(conn) if t["active"]]
-    depts = workflow.dept_options(conn)
-    reviewers = workflow.dept_reviewer_map(conn)
-    reviewer_json = {}
-    for d in depts:
-        rv = reviewers.get(d["dept_id"])
-        reviewer_json[str(d["dept_id"])] = None if not rv else {
-            "userid": rv["userid"], "name": rv["name"],
-            "has_assignees": bool(workflow.assignee_candidates(conn, d["dept_id"], rv["userid"])),
-            "source_label": "部门负责人" if rv["source"] == "leader" else "指定审核人",
-        }
+    pilot = config.MDM_PILOTS is not None
+    if pilot:
+        from . import trial
+        depts, reviewer_json = trial.catalog(conn)
+    else:
+        depts = workflow.dept_options(conn)
+        reviewers = workflow.dept_reviewer_map(conn)
+        reviewer_json = {}
+        for d in depts:
+            rv = reviewers.get(d["dept_id"])
+            reviewer_json[str(d["dept_id"])] = None if not rv else {
+                "userid": rv["userid"], "name": rv["name"],
+                "has_assignees": bool(workflow.assignee_candidates(conn, d["dept_id"], rv["userid"])),
+                "source_label": "部门负责人" if rv["source"] == "leader" else "指定审核人",
+            }
     samples = []
     if config.SAMPLES_DIR.exists():
         for p in sorted(config.SAMPLES_DIR.glob("*.txt")):
             samples.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
     today = today_bj()
     ctx = base_ctx(request, user, active="new", banner_title="新建督办事项",
-                   banner_summary="上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
+                   banner_summary="两人试用 · 使用中台在职名册模拟办理，不发消息、不生成正式督办单。" if pilot else "上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
         "reviewer_json": reviewer_json,
         "draft": drafts.load(conn,user["userid"],"new"),
-        "helper_names": {
+        "pilot_trial": pilot,
+        "helper_names": {k: [v["name"]] if v else [] for k,v in reviewer_json.items()} if pilot else {
             str(d["dept_id"]): [m["name"] for m in workflow.helper_recipients(conn, d["dept_id"])]
             for d in depts
         },
@@ -883,6 +889,15 @@ def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Bo
     if config.DEV_MODE:
         jobs.dispatch_pending(conn)
     return JSONResponse(res, status_code=201)
+
+
+@app.post("/api/v1/tasks/trial")
+def api_trial(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    from . import trial
+    user = api_user(request, conn)
+    if config.MDM_PILOTS is None or not user["can_create"]:
+        raise AppError(403, "FORBIDDEN", "仅试用建单人员可试跑")
+    return trial.run(conn, payload.get("items"))
 
 
 @app.post("/api/v1/tasks/batch")

@@ -93,3 +93,42 @@ def test_old_queue(conn, monkeypatch):
     monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
     r=jobs.dispatch_pending(conn)
     assert r["sent"]==0 and r["cancelled"]==1
+
+
+def test_directory_trial(client, conn, monkeypatch):
+    from app import trial
+    monkeypatch.setattr(config, "MDM_PILOTS", PILOTS)
+    conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
+    orgs, people = sample()
+    orgs.append(dict(orgs[0], organizationCode="100001", organizationName="协作部", personInChargeCode="04"))
+    people[3]["organizationCode"] = "100001"
+    mdm.publish(conn, mdm.build(orgs,people), PILOTS)
+    assert client.post("/login",data={"userid":"zhangwei"},follow_redirects=False).status_code==302
+    page = client.get("/tasks/new")
+    assert page.status_code == 200 and "试验部" in page.text
+    depts, heads = trial.catalog(conn)
+    assert {m["name"] for m in heads["100000"]["members"]} == {"张伟","王芳"}
+    assert heads["100001"]["members"] == []
+    item = dict(title="试跑事项",description="核实进度",source="试跑纪要",occurred_on="2026-11-10",
+                due_on="2026-11-20",type_id=2,owner_dept_id=100000,helper_dept_ids=[100001],
+                heads=[trial.key("03"),trial.key("04")],worker=trial.key("01"))
+
+    def counts():
+        return [conn.execute("SELECT count(*) AS n FROM "+t).fetchone()["n"]
+                for t in ("users","tasks","notifications","files")]
+
+    def post(**changes):
+        return client.post("/api/v1/tasks/trial",json={"items":[dict(item,**changes)]})
+
+    before = counts()
+    resp = post()
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["results"] == [dict(reviewer="李强",worker="张伟",stage="closed",helpers=["示例"],
+        actions=["create","assign","report","confirm_progress","submit_close","approve_dept","approve_final"])]
+    assert post(worker=trial.key("04")).status_code == 409
+    assert post(worker=trial.key("03")).status_code == 409
+    assert post(heads=list(reversed(item["heads"]))).status_code == 409
+    assert client.post("/api/v1/tasks/batch",json={"items":[item]}).status_code==409
+    conn.execute("UPDATE md_staff SET unit_code='100001' WHERE employee_code='01'")
+    assert post().status_code == 409
+    assert counts() == before

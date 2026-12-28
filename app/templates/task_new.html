@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% block title %}新建督办事项{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=3">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=4">{% endblock %}
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
   <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传或手填</li>
   <li class="step" data-step="2"><span class="step-no">2</span>核对事项清单</li>
-  <li class="step" data-step="3"><span class="step-no">3</span>确认并批量派发</li>
+  <li class="step" data-step="3"><span class="step-no">3</span>{{ '核对并试跑' if pilot_trial else '确认并批量派发' }}</li>
 </ol>
 
 <section class="panel" id="receiptPanel" hidden aria-live="polite">
@@ -77,8 +77,8 @@
 
 <section class="panel" id="confirmPanel" hidden>
   <div class="panel-head">
-    <h2 class="panel-title">确认并批量派发</h2>
-    <span class="panel-hint">确认后生成督办单，提交给各主办部门负责人指定经办人</span>
+    <h2 class="panel-title">{{ '核对并试跑' if pilot_trial else '确认并批量派发' }}</h2>
+    <span class="panel-hint">{{ '仅模拟各角色操作，不发消息、不生成正式督办单' if pilot_trial else '确认后生成督办单，提交给各主办部门负责人指定经办人' }}</span>
   </div>
   <div class="panel-body">
     <div class="inline-error" id="dispatchError" hidden role="alert"></div>
@@ -97,6 +97,7 @@
   var types = {{ types|tojson }};
   var depts = {{ depts|tojson }};
   var samples = {{ samples|tojson }};
+  const pilot = {{ pilot_trial|default(false)|tojson }};
   var helperNames = {{ helper_names|tojson }};
   var reviewerMap = {{ reviewer_json|tojson }};
   var maxMb = {{ max_mb }};
@@ -160,7 +161,7 @@
     return '<option value="' + d.dept_id + '">' + DB.escapeHtml(d.name) + '</option>';
   }).join('');
   var helperChips = depts.map(function (d) {
-    return '<label class="chip"><input type="checkbox" data-helper="' + d.dept_id + '"><span>' + DB.escapeHtml(d.name) + '</span></label>';
+    return '<label class="chip"><input type="checkbox" data-helper="' + d.dept_id + '"><span>' + DB.escapeHtml(d.name + (pilot ? ' · '+(reviewerMap[d.dept_id]?.name || '缺负责人') : '')) + '</span></label>';
   }).join('');
 
   function setStep(n) {
@@ -262,8 +263,13 @@
         '<label class="field"><span>事项产生时间 *</span><input class="input" type="date" data-field="occurred_on"></label>' +
         '<label class="field"><span>截止日期 *</span><input class="input" type="date" data-field="due_on"></label>' +
         '<div class="field field-full form-hint" data-role="hints" hidden></div>' +
-        '<label class="field field-full"><span>主办部门 *</span><select class="select" data-field="owner_dept_id">' + deptOptions + '</select><small class="reviewer-hint" data-role="reviewer"></small></label>' +
-        '<div class="field field-full"><span>协办部门（仅知会，可多选）</span><div class="chip-group">' + helperChips + '</div></div>' +
+        '<label class="field field-full"><span>主办部门 *</span>' +
+        (pilot ? '<input type="search" class="input" data-filter="owner" aria-label="搜索主办部门" placeholder="输入部门名筛选下方列表">' : '') +
+        '<select class="select" data-field="owner_dept_id">' + deptOptions + '</select><small class="reviewer-hint" data-role="reviewer"></small></label>' +
+        (pilot ? '<label class="field field-full"><span>模拟指派经办人 *</span><select class="select" data-field="worker"></select></label>' : '') +
+        '<div class="field field-full"><span>协办部门（仅知会，可多选）</span>' +
+        (pilot ? '<input type="search" class="input" data-filter="helper" aria-label="搜索协办部门" placeholder="搜索部门或负责人">' : '') +
+        '<div class="chip-group' + (pilot ? ' directory-list' : '') + '">' + helperChips + '</div></div>' +
 
         '<div class="field field-full cc-check cc-diff" data-role="conflict" aria-live="polite" hidden>' +
           '<strong>协办部门有变化</strong><div data-role="comparison"></div>' +
@@ -302,6 +308,15 @@
   }
 
   function updateCardReviewer(card, item) {
+    if (pilot) {
+      const select = card.querySelector('[data-field=worker]');
+      const people = reviewerMap[item.owner_dept_id]?.members || [];
+      select.replaceChildren(new Option(item.owner_dept_id ? '请选择本部门在职人员' : '请先选择主办部门',''));
+      people.forEach(m => select.add(new Option(m.name,m.id)));
+      select.disabled = !people.length;
+      select.value = people.some(m => m.id === item.worker) ? item.worker : '';
+      item.worker = select.value;
+    }
     card.querySelectorAll('[data-helper]').forEach(function (cb) {
       cb.disabled = Number(cb.dataset.helper) === item.owner_dept_id;
     });
@@ -315,10 +330,10 @@
     var rv = reviewerMap[String(item.owner_dept_id)];
     if (rv && !rv.has_assignees) {
       hint.classList.add('is-warn');
-      hint.textContent = '暂无可指定经办人，请更换部门或联系管理员补充人员。';
+      hint.textContent = (pilot ? '负责人 · '+rv.name+'。' : '') + '暂无可指定经办人，请更换部门或联系管理员补充人员。';
     } else if (rv) {
       hint.classList.add('is-ok');
-      hint.textContent = '待 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
+      hint.textContent = pilot ? '中台部门负责人 · '+rv.name : '待 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
     } else {
       hint.classList.add('is-warn');
       hint.textContent = '该部门未设置部门负责人，无法派发。';
@@ -389,6 +404,8 @@
     if (!it.owner_dept_id) errors.owner_dept_id = '选择主办部门';
     else if (!reviewerMap[it.owner_dept_id]) errors.owner_dept_id = '主办部门缺少负责人';
     else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
+    if (pilot && !errors.owner_dept_id && !reviewerMap[it.owner_dept_id].members.some(m=>m.id===it.worker))
+      errors.worker='请选择本部门在职经办人';
     const checking=helperChecks.get(it);
     if (checking) errors.description=checking.failed ? '协办核对失败，请点击核对重试' : '正在核对协办部门…';
     else if (it.hadHelperText && !it.helperResolution && (it.hasUnknown
@@ -574,7 +591,7 @@
     el('readyBtn').textContent = missingOnly ? '仅选全部完整项' : '仅选完整项';
     nextBtn.textContent = '核对已选 ' + on + ' 条';
     nextBtn.disabled = !on;
-    dispatchBtn.textContent = '确认派发 ' + on + ' 条';
+    dispatchBtn.textContent = (pilot ? '试跑闭环 ' : '确认派发 ') + on + ' 条';
   }
 
   function renderAll() {
@@ -608,6 +625,8 @@
         occurred_on: it.occurred_on,
         due_on: it.due_on,
         owner_dept_id: Number(it.owner_dept_id),
+        worker: pilot ? it.worker : undefined,
+        heads: pilot ? [it.owner_dept_id,...it.helper_dept_ids].map(id=>reviewerMap[id].userid) : undefined,
         helper_dept_ids: it.helper_dept_ids.map(Number),
         had_helper_text: it.hadHelperText || undefined,
         helper_resolution: it.helperResolution || undefined,
@@ -635,11 +654,11 @@
             (it.resolved ? ' · 原文协办「'+DB.escapeHtml(it.unmatched.join('、'))+'」已核对，'+(helpers.length?'按所选部门知会':'本条无需知会') : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
         '</div>' +
-        '<div class="confirm-reviewer">派发至：' + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
+        '<div class="confirm-reviewer">' + (pilot ? '模拟经办 · '+DB.escapeHtml(rv.members.find(m=>m.id===it.worker).name)+'<br>负责人 · ' : '派发至：') + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
         '<button type="button" class="link-btn" data-revise="' + items.indexOf(it) + '">修改</button>' +
       '</div>';
     }).join('');
-    confirmSummary.innerHTML = '<p class="confirm-lead">本次派发 ' + list.length + ' 条' +
+    confirmSummary.innerHTML = '<p class="confirm-lead">' + (pilot?'本次试跑 ':'本次派发 ') + list.length + ' 条' +
       (list.length < items.length ? '，另有 ' + (items.length-list.length) + ' 条未勾选，自动保存 7 天，可继续补录' : '') + '。</p>' + rows;
     updateCounts();
   }
@@ -762,9 +781,26 @@
     if (err) { DB.showError(dispatchError, err.message); return; }
     busy = true;
     backBtn.disabled = true;
-    DB.setBusy(dispatchBtn,true,'正在派发…');
+    DB.setBusy(dispatchBtn,true,pilot?'正在模拟办理…':'正在派发…');
     let sending = false;
     try {
+      if (pilot) {
+        confirmSummary.querySelector('.trial-result')?.remove();
+        const res = await DB.api('POST','/api/v1/tasks/trial',{items:payloadItems()});
+        const result = document.createElement('div');
+        result.className = 'trial-result';
+        result.setAttribute('role','status');
+        result.textContent = res.results.length+' 条模拟销号完成 · 消息发送 0 条。草稿保留，未写入正式台账。';
+        const flow = document.createElement('div');
+        flow.textContent='派发 → 指派 → 进展填报与确认 → 申请销号 → 部门审核 → 战略复核 → 销号';
+        result.append(flow);
+        confirmSummary.prepend(result);
+        result.scrollIntoView({block:'center'});
+        busy = false;
+        backBtn.disabled = false;
+        DB.setBusy(dispatchBtn,false);
+        return;
+      }
       if (!pendingId) {
         pendingId = DB.newId();
         draft.edit();
@@ -932,6 +968,21 @@
     var idx = Number(card.getAttribute('data-idx'));
     var item = items[idx];
     if (!item) return;
+    if (t.dataset.filter) {
+      const query = t.value.trim();
+      if (t.dataset.filter === 'helper') {
+        card.querySelectorAll('.chip').forEach(chip=>{
+          chip.style.display = chip.textContent.includes(query) || chip.querySelector('input').checked ? '' : 'none';
+        });
+      } else {
+        const select = card.querySelector('[data-field=owner_dept_id]');
+        select.replaceChildren(new Option('请选择主办部门',''));
+        depts.filter(d=>d.name.includes(query) || d.dept_id===item.owner_dept_id)
+          .forEach(d=>select.add(new Option(d.name,d.dept_id)));
+        select.value = item.owner_dept_id || '';
+      }
+      return;
+    }
     DB.clearError(itemsError);
     if (t.hasAttribute('data-helper')) {
       item.resolved = false;
@@ -947,6 +998,7 @@
       } else if (field === 'owner_dept_id') {
         item.resolved=false;
         item.helperResolution=null;
+        if (pilot && item.owner_dept_id !== Number(t.value)) item.worker = "";
         item.owner_dept_id = t.value ? Number(t.value) : null;
         item.helper_dept_ids = item.helper_dept_ids.filter(id => id !== item.owner_dept_id);
         card.querySelectorAll('[data-helper]').forEach(cb => {

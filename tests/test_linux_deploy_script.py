@@ -120,10 +120,10 @@ def test_package_excludes_local_data(tmp_path):
     root = SCRIPT.parents[1]
     shutil.copytree(root / "deploy", tmp_path / "deploy")
     (tmp_path / "app").mkdir()
-    for name in ("main.py", "postgres.sql", ".env", "app.db", "message_log.jsonl"):
+    for name in ("main.py", "postgres.sql", "schema.sql", ".env", "app.db", "message_log.jsonl"):
         (tmp_path / "app" / name).touch()
     subprocess.run([sys.executable, str(tmp_path / "deploy/package.py")], check=True)
     with tarfile.open(tmp_path / "dist/duban-postgresql.tar.gz") as archive:
         names = set(archive.getnames())
-    assert {n for n in names if n.startswith("app/")} == {"app/main.py", "app/postgres.sql"}
+    assert {n for n in names if n.startswith("app/")} == {"app/main.py", "app/postgres.sql", "app/schema.sql"}
     assert {"deploy/duban.service", "deploy/duban-pg.service", "deploy/install.sh"} <= names

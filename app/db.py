@@ -23,6 +23,15 @@ from . import config, rounds
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 SCHEMA_VERSION = 1
 
+
+class Rehearsal(sqlite3.Connection):
+    """Always ephemeral, never bound to the application database."""
+    def __init__(self):
+        super().__init__(":memory:", isolation_level=None)
+        self.row_factory = sqlite3.Row
+        self.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
 _TABLES_IN_DROP_ORDER = [
     "md_staff", "md_units",
     "proof_rounds", "task_rounds", "dispatch_receipts", "editor_drafts", "task_history",
@@ -63,7 +72,7 @@ def get_conn():
 @contextmanager
 def tx(conn: sqlite3.Connection, immediate: bool = True):
     """写事务：默认 BEGIN IMMEDIATE，串行化少量并发写入。"""
-    if config.DB_BACKEND == "postgresql":
+    if config.DB_BACKEND == "postgresql" and not isinstance(conn, Rehearsal):
         with conn.raw.transaction():
             if immediate:
                 # Serialize numbering and stage transitions across workers.

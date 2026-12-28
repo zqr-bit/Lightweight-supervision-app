@@ -109,3 +109,8 @@
 #pickCount { overflow-wrap:anywhere; }
 #nextBtn { flex-shrink:0; }
 @media(max-width:420px) { #pickCount {font-size:12px;} #nextBtn {padding-inline:10px;} }
+
+.directory-list {max-height: 13rem; overflow-y: auto; overscroll-behavior: contain; padding: .3rem;}
+.directory-list .chip:has(:checked) {order: -1;}
+.trial-result {padding: 1rem; background: #e7f6f3; color: #075957; border-radius: .7rem; line-height: 1.8;}
+.trial-result div {font-size: .9rem;}

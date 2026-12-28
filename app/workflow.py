@@ -125,7 +125,7 @@ def get_user(conn, userid: str) -> dict | None:
 
 def user_context(conn, userid: str) -> dict | None:
     """汇总当前用户身份：部门、岗位、角色、管理范围。用户不存在或已停用返回 None。"""
-    if not config.pilot_allowed(userid):
+    if not isinstance(conn, db.Rehearsal) and not config.pilot_allowed(userid):
         return None
     row = conn.execute("SELECT * FROM users WHERE userid = ?", (userid,)).fetchone()
     if not row or not row["active"]:
@@ -1235,7 +1235,7 @@ def _insert_event(conn, task_id: int, action: str, actor_id: str, note: str,
 def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: str, content: str,
                          link: str, dedup_key: str, now: datetime) -> bool:
     """写入待发消息；接收人不存在/已停用时跳过。返回是否新增。"""
-    if not config.pilot_allowed(recipient_id):
+    if isinstance(conn, db.Rehearsal) or not config.pilot_allowed(recipient_id):
         return False
     u = conn.execute("SELECT active FROM users WHERE userid = ?", (recipient_id,)).fetchone()
     if not u or not u["active"]:
@@ -1350,6 +1350,8 @@ def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
 
 
 def _dispatch(conn, actor_id, items, now, notify, request_id, *, single):
+    if config.MDM_PILOTS is not None and not isinstance(conn, db.Rehearsal):
+        raise AppError(409, "TRIAL_ONLY", "两人试用期间仅支持隔离试跑，未正式派发")
     now = now or now_bj()
     if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id)):
         raise AppError(422, "VALIDATION_ERROR", "派发批次号不正确")
