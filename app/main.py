@@ -806,6 +806,7 @@ def api_me(request: Request, conn=Depends(get_conn)):
         "userid": user["userid"], "name": user["name"], "position": user["position"],
         "roles": user["roles"], "dept_ids": user["dept_ids"], "dept_id": user["dept_id"],
         "dept_name": user["dept_name"], "display": user["display"],
+        **({"directory": user["directory"]} if user.get("directory") else {}),
         "leader_dept_ids": user["leader_dept_ids"], "reviewer_dept_ids": user["reviewer_dept_ids"],
         "managed_dept_ids": user["managed_dept_ids"], "is_admin": user["is_admin"], "is_exec": user["is_exec"],
         "is_exec_all": user["is_exec_all"], "is_creator": user["is_creator"], "can_create": user["can_create"],

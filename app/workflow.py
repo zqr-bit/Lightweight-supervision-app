@@ -125,6 +125,8 @@ def get_user(conn, userid: str) -> dict | None:
 
 def user_context(conn, userid: str) -> dict | None:
     """汇总当前用户身份：部门、岗位、角色、管理范围。用户不存在或已停用返回 None。"""
+    if not config.pilot_allowed(userid):
+        return None
     row = conn.execute("SELECT * FROM users WHERE userid = ?", (userid,)).fetchone()
     if not row or not row["active"]:
         return None
@@ -175,10 +177,20 @@ def user_context(conn, userid: str) -> dict | None:
     managed = sorted(set(leader_depts) | set(reviewer_depts))
     primary = mems[0] if mems else None
     position = user["position"] or ("督办管理员" if is_admin else "经办人")
+    # Directory attributes are informational. Never derive pilot permissions from them.
+    directory = None
+    if config.MDM_PILOTS is not None:
+        row = conn.execute("""SELECT d.name AS department, h.name AS head, e.name AS executive
+            FROM md_staff s JOIN md_units d ON s.unit_code=d.code
+            LEFT JOIN md_staff h ON d.head_code=h.employee_code
+            LEFT JOIN md_staff e ON d.executive_code=e.employee_code
+            WHERE s.wecom_id=? AND s.name=?""", (userid, user["name"])).fetchone()
+        directory = dict(row) if row else None
     return {
         "userid": userid,
         "name": user["name"],
         "position": position,
+        "directory": directory,
         "dept_id": primary["dept_id"] if primary else None,
         "dept_name": primary["dept_name"] if primary else "",
         "dept_ids": dept_ids,
@@ -1223,6 +1235,8 @@ def _insert_event(conn, task_id: int, action: str, actor_id: str, note: str,
 def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: str, content: str,
                          link: str, dedup_key: str, now: datetime) -> bool:
     """写入待发消息；接收人不存在/已停用时跳过。返回是否新增。"""
+    if not config.pilot_allowed(recipient_id):
+        return False
     u = conn.execute("SELECT active FROM users WHERE userid = ?", (recipient_id,)).fetchone()
     if not u or not u["active"]:
         return False

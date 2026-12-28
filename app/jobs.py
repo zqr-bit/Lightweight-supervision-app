@@ -480,6 +480,10 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
             if n["status"] not in ("pending", "failed"):
                 summary["skipped"] += 1
                 continue
+            if not config.pilot_allowed(n["recipient_id"]):
+                conn.execute("UPDATE notifications SET status='cancelled',last_error='outside_pilot' WHERE id=?", (n["id"],))
+                summary["cancelled"] += 1
+                continue
             if n["next_try_at"] and n["next_try_at"] > to_iso(now):
                 summary["skipped"] += 1
                 continue

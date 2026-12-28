@@ -200,6 +200,8 @@ def sync_org(conn, now=None) -> dict:
     from . import db, workflow, org_changes
     from .timeutil import now_bj
     now = now or now_bj()
+    if config.MDM_PILOTS is not None:
+        raise WecomError("中台试用期间停用企微全量覆盖")
     org = fetch_org()
     if not org["departments"] or not org["users"] or not any(u["active"] and u["departments"] for u in org["users"]):
         raise WecomError("通讯录返回空数据，已保留上次同步结果")
@@ -263,6 +265,8 @@ def _apply_org(conn,org,now):
 
 def send_text(userid: str, content: str) -> None:
     """发送文本应用消息（/cgi-bin/message/send）。失败抛 WecomError，由调用方记录并重试。"""
+    if not config.pilot_allowed(userid):
+        raise WecomError("接收人不在试用名单中")
     _require_configured()
     token = get_access_token()
     try:

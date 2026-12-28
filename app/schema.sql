@@ -192,3 +192,12 @@ CREATE TABLE IF NOT EXISTS proof_rounds (
     file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
     event_id INTEGER NOT NULL REFERENCES task_rounds(event_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS md_units (
+    code TEXT PRIMARY KEY, name TEXT NOT NULL, parent_code TEXT NOT NULL, is_company TEXT NOT NULL,
+    head_code TEXT, head_status TEXT NOT NULL, executive_code TEXT, executive_status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS md_staff (
+    employee_code TEXT PRIMARY KEY, wecom_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    unit_code TEXT NOT NULL REFERENCES md_units(code)
+);

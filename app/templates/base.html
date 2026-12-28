@@ -29,7 +29,11 @@
     </nav>
     <details class="identity">
       <summary><span>{{ user.name[:1] }}</span>{{ user.name }} <small>⌄</small></summary>
-      <div><strong>{{ user.dept_name }} · {{ user.position }}</strong>
+      <div><strong>{{ user.directory.department if user.directory else user.dept_name }} · {{ user.position }}</strong>
+      {% if user.directory %}
+      <small>部门负责人 · {{ user.directory.head or '待核对' }}</small>
+      <small>分管领导 · {{ user.directory.executive or '待核对' }}</small>
+      {% endif %}
       {% if dev_mode %}<a href="/login?next={{ current_path|urlencode }}">切换身份</a>{% endif %}
       <a href="/logout">退出登录</a></div>
     </details>
