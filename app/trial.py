@@ -11,6 +11,11 @@ def key(value):
     return sha256(value.encode()).hexdigest()[:20]
 
 
+def department_id(code):
+    return int(code) if code.isdecimal() and str(int(code)) == code and 1 < int(code) < 2**52 else (
+            2**52 + int(key(code)[:13],16))
+
+
 def catalog(conn):
     # One statement sees one weekly publication, including staff and heads.
     rows = conn.execute("""SELECT d.code,d.name,p.name AS parent,h.employee_code AS head,
@@ -23,8 +28,7 @@ def catalog(conn):
     groups, reviewers = {}, {}
     for r in rows:
         code, name = r["code"], r["name"]
-        did = int(code) if code.isdecimal() and str(int(code)) == code and 1 < int(code) < 2**52 else (
-            2**52 + int(key(code)[:13],16))
+        did = department_id(code)
         if did not in groups:
             if labels[name] > 1:
                 name += f"（{r['parent'] or ''} · {code}）"

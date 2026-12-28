@@ -2277,7 +2277,8 @@ def _acc_finalize(acc: dict) -> dict:
 
 
 def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = None,
-                  type_id: int | None = None, restrict_dept_ids: list[int] | None = None) -> dict:
+                  type_id: int | None = None, restrict_dept_ids: list[int] | None = None,
+                  *, since: date | None = None, matrix: bool = False) -> dict:
     """统计口径：
     - 分母 = 统计日（as_of）已到期事项（due_on <= as_of）
     - 闭环数 = 其中在统计日前已复核销号（closed_on <= as_of）的事项
@@ -2296,6 +2297,9 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
 
     where = ["t.stage != 'cancelled'", "t.occurred_on <= ?"]
     params: list = [as_of_date.isoformat()] * 4
+    if since:
+        where.append("t.occurred_on >= ?")
+        params.append(since.isoformat())
     if dept_id:
         where.append("t.owner_dept_id = ?")
         params.append(int(dept_id))
@@ -2332,6 +2336,9 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
             "dept_id": t["owner_dept_id"], "dept_name": t["dept_name"], "sort": t["dept_sort"],
             **_empty_acc()})
         _acc_task(acc_d, t, as_of_date)
+        if matrix:
+            cell = acc_d.setdefault("cells", {}).setdefault(t["type_id"], _empty_acc())
+            _acc_task(cell, t, as_of_date)
         acc_t = by_type.setdefault(t["type_id"], {
             "type_id": t["type_id"], "type_name": t["type_name"], **_empty_acc()})
         _acc_task(acc_t, t, as_of_date)
@@ -2349,6 +2356,8 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
     dept_list = []
     for acc in by_dept.values():
         fin = _acc_finalize(acc)
+        if matrix:
+            fin["cells"] = {k:_acc_finalize(v) for k,v in fin["cells"].items()}
         fin["name"] = fin.pop("dept_name")
         dept_list.append(fin)
     dept_list.sort(key=lambda x: (-x["expired"], -x["tasks"], x["sort"], x["dept_id"]))

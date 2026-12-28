@@ -167,6 +167,8 @@ def page_user(request: Request, conn) -> dict:
     user = workflow.user_context(conn, uid)
     if not user:
         raise PageRedirect(_login_redirect_url(request))
+    from . import board
+    user["board_access"] = board.scope(conn, user)
     return user
 
 
@@ -676,6 +678,23 @@ def page_task_review(request: Request, conn=Depends(get_conn), task_id: int = 0)
         "reviewer_display": f"{task['owner_dept_name']} · {task['reviewer_name']}",
     })
     return render(request, "task_review.html", ctx)
+
+
+@app.get("/board", response_class=HTMLResponse)
+def page_board(request: Request, conn=Depends(get_conn), as_of: str = "", dept_id: str = "",
+               period: str = "year"):
+    from . import board
+    user = page_user(request, conn)
+    today = today_bj()
+    day = _opt_date(as_of) if as_of else today
+    if not day or day > today:
+        raise AppError(422, "INVALID_DATE", "统计日不能晚于今天")
+    ctx = base_ctx(request, user, active="board")
+    if dept_id and not _opt_int(dept_id):
+        raise AppError(422, "INVALID_DEPT", "请选择有效部门")
+    ctx.update(board.report(conn, user["board_access"], day, _opt_int(dept_id), period))
+    ctx["today"] = today.isoformat()
+    return render(request, "board.html", ctx)
 
 
 @app.get("/stats", response_class=HTMLResponse)
