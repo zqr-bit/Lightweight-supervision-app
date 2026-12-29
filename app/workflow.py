@@ -13,6 +13,7 @@ import json
 import re
 from datetime import date, datetime, timedelta
 
+from .management import DIRECTORY
 from . import config
 from . import db, rounds
 from .timeutil import at, iso_to_date, md, now_bj, to_iso, today_bj
@@ -180,10 +181,10 @@ def user_context(conn, userid: str) -> dict | None:
     # Directory attributes are informational. Never derive pilot permissions from them.
     directory = None
     if config.MDM_PILOTS is not None:
-        row = conn.execute("""SELECT d.name AS department, h.name AS head, e.name AS executive
-            FROM md_staff s JOIN md_units d ON s.unit_code=d.code
-            LEFT JOIN md_staff h ON d.head_code=h.employee_code
-            LEFT JOIN md_staff e ON d.executive_code=e.employee_code
+        row = conn.execute(DIRECTORY + """SELECT d.name AS department, h.name AS head, e.name AS executive
+            FROM org_staff s JOIN org_units d ON s.unit_code=d.code
+            LEFT JOIN org_staff h ON d.head_code=h.employee_code
+            LEFT JOIN org_staff e ON d.executive_code=e.employee_code
             WHERE s.wecom_id=? AND s.name=?""", (userid, user["name"])).fetchone()
         directory = dict(row) if row else None
     return {

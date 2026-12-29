@@ -799,6 +799,7 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可访问配置")
     tab = tab if tab in ("types", "roles", "notifications") else "types"
     depts = workflow.dept_options(conn)
+    from . import management
     admin_rows = conn.execute(
         """SELECT DISTINCT u.userid, u.name FROM roles r JOIN users u ON u.userid = r.userid
            WHERE r.role = 'admin' AND u.active = 1 ORDER BY u.userid"""
@@ -811,6 +812,7 @@ def page_admin_config(request: Request, conn=Depends(get_conn), tab: str = "type
         "depts": depts,
         "all_depts": workflow.all_dept_options(conn),
         "org": workflow.org_settings(conn),
+        "pairs": management.summary(conn) if config.MDM_PILOTS is not None and tab == "roles" else None,
         "admins": [dict(r) for r in admin_rows],
         "transfers": _config_transfers(conn, user),
         "notifications": _config_notifications(conn),

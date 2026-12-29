@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 
+from .management import DIRECTORY
 from . import db, workflow
 from .workflow import AppError
 
@@ -18,11 +19,11 @@ def department_id(code):
 
 def catalog(conn):
     # One statement sees one weekly publication, including staff and heads.
-    rows = conn.execute("""SELECT d.code,d.name,p.name AS parent,h.employee_code AS head,
+    rows = conn.execute(DIRECTORY + """SELECT d.code,d.name,p.name AS parent,h.employee_code AS head,
         h.name AS reviewer,s.employee_code AS worker,s.name AS employee
-        FROM md_units d LEFT JOIN md_units p ON p.code=d.parent_code
-        LEFT JOIN md_staff h ON d.head_status='matched' AND h.employee_code=d.head_code
-        LEFT JOIN md_staff s ON s.unit_code=d.code AND s.employee_code<>h.employee_code
+        FROM org_units d LEFT JOIN org_units p ON p.code=d.parent_code
+        LEFT JOIN org_staff h ON d.head_status='matched' AND h.employee_code=d.head_code
+        LEFT JOIN org_staff s ON s.unit_code=d.code AND s.employee_code<>h.employee_code
         WHERE lower(d.is_company)='n' ORDER BY d.name,d.code,s.name,s.employee_code""").fetchall()
     labels = Counter({r["code"]:r["name"] for r in rows}.values())
     groups, reviewers = {}, {}

@@ -208,3 +208,12 @@ CREATE TABLE IF NOT EXISTS md_staff (
     employee_code TEXT PRIMARY KEY, wecom_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
     unit_code TEXT NOT NULL REFERENCES md_units(code)
 );
+
+CREATE TABLE IF NOT EXISTS md_pairs (
+    stock TEXT PRIMARY KEY REFERENCES md_units(code),
+    tech TEXT NOT NULL UNIQUE REFERENCES md_units(code),
+    label TEXT NOT NULL, stock_at BIGINT, tech_at BIGINT,
+    head_code TEXT, head_status TEXT NOT NULL,
+    executive_code TEXT, executive_status TEXT NOT NULL,
+    CHECK (stock <> tech)
+);

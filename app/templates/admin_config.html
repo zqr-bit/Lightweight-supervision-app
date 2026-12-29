@@ -163,6 +163,20 @@
 <section class="panel">
   <div class="panel-head">
     <h2 class="panel-title">组织与权限</h2>
+    {% if pairs is not none %}
+    <span class="panel-hint">中台合并 · {{ pairs|length }} 组</span>
+  </div>
+  <div class="panel-body">
+    <p class="form-hint">每周同步股份与科技的直属部门，按工号比对任职。冲突时采纳组织最后更新时间较晚的一侧。时间相同或缺失时需在中台核对，待核对的岗位不自动派发或授权。同步不新增登录账号。</p>
+    <div class="table-wrap"><table class="data-table responsive">
+      <thead><tr><th>管理单元</th><th>股份编码 / 最后更新</th><th>科技编码 / 最后更新</th><th>负责人</th><th>分管领导</th></tr></thead>
+      <tbody>{% for p in pairs %}
+      <tr><td data-label="管理单元">{{ p.label }}</td><td data-label="股份编码 / 最后更新">{{ p.stock }}<br><small>{{ p.stock_time }}</small></td><td data-label="科技编码 / 最后更新">{{ p.tech }}<br><small>{{ p.tech_time }}</small></td>
+      <td data-label="负责人">{{ p.head or ('待核对' if p.head_status=='review' else '暂无在职负责人') }}</td>
+      <td data-label="分管领导">{{ p.executive or ('待核对' if p.executive_status=='review' else '暂无在职分管领导') }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}
     <span class="panel-hint">权限按企业微信通讯录自动判定，无需逐人配置角色</span>
   </div>
   <div class="panel-body">
@@ -220,6 +234,7 @@
         <button type="submit" class="btn btn-primary">保存组织与权限</button>
       </div>
     </form>
+    {% endif %}
   </div>
 </section>
 {% endif %}

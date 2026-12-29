@@ -132,3 +132,71 @@ def test_directory_trial(client, conn, monkeypatch):
     conn.execute("UPDATE md_staff SET unit_code='100001' WHERE employee_code='01'")
     assert post().status_code == 409
     assert counts() == before
+
+
+def pair_sample(left=200, right=100):
+    orgs, people = sample()
+    def unit(code, parent, label, **kw):
+        return dict(orgs[0],organizationCode=code,parentOrganizationCode=parent,
+                    organizationName=label,**kw)
+    orgs = [dict(orgs[0],isCompany="y"),unit("200000","100000","技术",isCompany="y"),
+            unit("100001","100000","党委组织部（人力资源部）",updateAt=left),
+            unit("200001","200000","人力资源部",updateAt=right,personInChargeCode="04",responsibleLeaderCode="03"),
+            unit("300001","100001","人力资源部")]
+    for p in people:
+        p["organizationCode"]="100001" if p["employeeCode"] in ("01","03") else "200001"
+    return orgs,people
+
+
+@pytest.mark.parametrize("a,b",[(101,101),(None,100),("invalid",100),(100,0)])
+def test_pending_pair(a,b):
+    orgs,people=pair_sample(a,b)
+    orgs[3]["responsibleLeaderCode"]="04"
+    p=mdm.profile(mdm.build(orgs,people),"zhangwei")
+    assert p["head_status"]=="review" and not p["head"]
+    assert p["executive"]=="示例"
+
+
+def test_weekly_pair_changes(conn,client,monkeypatch):
+    from app import board,trial
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
+    orgs,people=pair_sample()
+    orgs[2]["responsibleLeaderCode"]="02"
+    def sync():
+        result=mdm.publish(conn,mdm.build(orgs,people),PILOTS)
+        assert result["staff"]==4 and result["merged"]==1
+        return result
+    sync()
+    assert client.post("/login",data={"userid":"zhangwei"},follow_redirects=False).status_code==302
+    assert "中台合并" in client.get("/admin/config?tab=roles").text
+    assert workflow.user_context(conn,"zhangwei")["directory"]["head"]=="李强"
+    def access():
+        return board.scope(conn,workflow.user_context(conn,"wangfang"))
+    assert access()["ids"]==[200001]
+    d,r=trial.catalog(conn)
+    assert {x["dept_id"] for x in d}=={200001,300001}
+    assert {s["name"] for s in r["200001"]["members"]}=={"张伟","王芳","示例"}
+    orgs[3]["updateAt"]=300
+    people[0]["organizationCode"]="300001"
+    sync()
+    assert access() is None
+    assert trial.catalog(conn)[1]["200001"]["name"]=="示例"
+    assert {s["name"] for s in trial.catalog(conn)[1]["200001"]["members"]}=={"王芳","李强"}
+    orgs[2]["updateAt"]=300
+    assert sync()["pending_review"]==1
+    assert trial.catalog(conn)[1]["200001"] is None
+    assert access() is None
+    assert "待核对" in client.get("/admin/config?tab=roles").text
+    assert conn.execute("SELECT count(*) AS n FROM md_units").fetchone()["n"]==5
+    assert conn.execute("SELECT count(*) AS n FROM notifications").fetchone()["n"]==0
+
+
+def test_inactive_and_ambiguous_pairs():
+    orgs,people=pair_sample()
+    people[2]["employeeStatus"]="离职"
+    assert mdm.profile(mdm.build(orgs,people),"wangfang")["head_status"]=="departed"
+    orgs.append(dict(orgs[2],organizationCode="100002"))
+    assert not mdm.build(orgs,people)[0].pairs
+    orgs[-1]["existenceStatus"]="4"
+    assert len(mdm.build(orgs,people)[0].pairs)==1

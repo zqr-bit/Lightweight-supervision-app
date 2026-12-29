@@ -1,6 +1,7 @@
 """Dashboard data scope is independent of login and workflow permissions."""
 import json
 
+from .management import DIRECTORY
 from . import config, workflow
 from .trial import department_id
 
@@ -19,8 +20,8 @@ def scope(conn, user):
         return None
 
     # The stored identity must still match the weekly in-service directory.
-    row = conn.execute("""SELECT s.employee_code, s.unit_code, a.value
-        FROM md_staff s LEFT JOIN app_settings a ON a.key='board_access_v1'
+    row = conn.execute(DIRECTORY + """SELECT s.employee_code, s.unit_code, a.value
+        FROM org_staff s LEFT JOIN app_settings a ON a.key='board_access_v1'
         WHERE s.wecom_id=? AND s.name=?""", (user["userid"], user["name"])).fetchone()
     if not row:
         return None
@@ -28,8 +29,8 @@ def scope(conn, user):
     employee = row["employee_code"]
     if [employee, user["userid"], user["name"]] in settings.get("leaders", []):
         return {"label": "全公司", "ids": None}
-    units = conn.execute("""SELECT code,name,head_code,head_status,executive_code,executive_status
-        FROM md_units WHERE lower(is_company)='n' AND
+    units = conn.execute(DIRECTORY + """SELECT code,name,head_code,head_status,executive_code,executive_status
+        FROM org_units WHERE lower(is_company)='n' AND
         (head_code=? OR executive_code=? OR code=?)""", (employee,employee,row["unit_code"])).fetchall()
     managed, supervised = set(), set()
     for unit in units:

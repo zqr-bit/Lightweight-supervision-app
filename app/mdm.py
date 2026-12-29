@@ -4,6 +4,8 @@ import os
 
 import httpx
 
+from .management import Units, pair_units, updated
+
 ORG = "organizationCode organizationName parentOrganizationCode isCompany existenceStatus personInChargeCode responsibleLeaderCode source updateAt"
 EMP = "employeeCode fullName enterpriseWechatAccount organizationCode employeeStatus"
 
@@ -51,7 +53,7 @@ def build(orgs, people):
         signatures = {tuple(text(v[k]) for k in ORG.split() if k != "updateAt") for v in versions}
         if len(signatures) != 1:
             raise ValueError("同一组织编码对应不同业务字段，请中台核对")
-        units[code] = max(versions, key=lambda r: int(r.get("updateAt") or 0))
+        units[code] = max(versions, key=lambda r: updated(r.get("updateAt")) or 0)
     staff = index(people, "employeeCode")
     if not units or any(not text(r["organizationCode"]) for r in orgs) or len(staff) != len(people):
         raise ValueError("缺少组织编码、员工工号或工号重复")
@@ -93,12 +95,13 @@ def build(orgs, people):
             return None, "departed"
         return code, "matched"
 
-    departments = {}
+    departments = Units()
     for code, d in units.items():
         if text(d["existenceStatus"]) == "1":
             departments[code] = (
                 text(d["organizationName"]), text(d["parentOrganizationCode"]), text(d["isCompany"]),
                 *appointment(d, "personInChargeCode"), *appointment(d, "responsibleLeaderCode"))
+    pair_units(departments, units)
     return departments, active
 
 
@@ -110,6 +113,11 @@ def profile(directory, userid):
         raise ValueError("试用账号在在职名册中无唯一精确匹配")
     code, name, dept = hits[0]
     label, parent, company, lead, status, executive, executive_status = units[dept]
+    for pair in getattr(units, "pairs", {}).values():
+        if dept in (pair.stock, pair.tech):
+            dept, label = pair.tech, pair.label
+            lead, status, executive, executive_status = pair[5:]
+            break
     return dict(employee=code, name=name, dept=dept, department=label,
                 head=staff[lead][1] if lead else None, head_status=status,
                 executive=staff[executive][1] if executive else None, executive_status=executive_status)
@@ -143,16 +151,23 @@ def publish(conn, directory, pilots):
         for uid in pilots:
             if profile(directory, uid)["name"] != live[uid]:
                 raise ValueError("试用成员姓名与中台不一致")
+        conn.execute("DELETE FROM md_pairs")
         conn.execute("DELETE FROM md_staff")
         conn.execute("DELETE FROM md_units")
         for code, fields in units.items():
             conn.execute("""INSERT INTO md_units
                 (code,name,parent_code,is_company,head_code,head_status,executive_code,executive_status)
                 VALUES (?,?,?,?,?,?,?,?)""", (code, *fields))
+        pairs = getattr(units, "pairs", {})
+        for p in pairs.values():
+            conn.execute("""INSERT INTO md_pairs
+                (stock,tech,label,stock_at,tech_at,head_code,head_status,executive_code,executive_status)
+                VALUES (?,?,?,?,?,?,?,?,?)""", tuple(p))
         for code, fields in staff.items():
             conn.execute("""INSERT INTO md_staff (employee_code,wecom_id,name,unit_code)
                             VALUES (?,?,?,?)""", (code, *fields))
-    return {"units": len(units), "staff": len(staff),
+    return {"units": len(units), "staff": len(staff), "merged": len(pairs),
+            "pending_review": sum("review" in (p.head_status,p.executive_status) for p in pairs.values()),
             "unresolved_heads": sum(v[2]=="n" and not v[3] for v in units.values()),
             "missing_active_parent": sum(bool(v[1]) and v[1] not in units for v in units.values())}
 
