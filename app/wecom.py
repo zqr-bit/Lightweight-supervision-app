@@ -285,5 +285,5 @@ def send_text(userid: str, content: str) -> None:
         },
     )
     invalid = str(data.get("invaliduser") or "")
-    if invalid and userid in invalid.split("|"):
+    if (invalid and userid in invalid.split("|")) or userid in str(data.get("unlicenseduser") or "").split("|"):
         raise WecomError("接收人不在应用可见范围或账号无效")

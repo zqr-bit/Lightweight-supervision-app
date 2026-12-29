@@ -298,3 +298,104 @@ def test_finance_sections_and_excluded_units(conn, monkeypatch):
     assert heads["200005"]["sections"]=={"本部":2,"财务共享中心":1}
     assert {m["name"]:m["section"] for m in heads["200005"]["members"]}=={
         "成员200005":"本部","成员200067":"财务共享中心"}
+
+def test_live_dispatch(conn,client,monkeypatch):
+    from app import live,board
+    monkeypatch.setattr(config,"MDM_LIVE",True)
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    orgs,people=pair_sample()
+    people[3]["organizationCode"]="300001"
+    orgs[4]["personInChargeCode"]="04"
+    mdm.publish(conn,mdm.build(orgs,people),PILOTS)
+    ids={"zhangwei","wangfang","liqiang","other","outsider"}
+    monkeypatch.setattr(live,"visible_ids",lambda: ids)
+    live.refresh(conn,force=True)
+    assert not workflow.user_context(conn,"outsider")
+    assert not board.scope(conn,workflow.user_context(conn,"wangfang"))
+    assert client.post("/login",data={"userid":"zhangwei"},follow_redirects=False).status_code==302
+    page=client.get("/tasks/new")
+    assert page.status_code==200 and "正式派发将写入" in page.text and "核对并试跑" not in page.text
+    assert client.post("/api/v1/tasks/trial",json={}).status_code==403
+    assert 'href="/stats"' not in client.get("/").text
+    receivers=[]
+    monkeypatch.setattr(wecom,"is_configured",lambda:True)
+    monkeypatch.setattr(wecom,"send_text",lambda uid,msg:receivers.append(uid))
+    data=dict(title="测试",source="会议",type_id=2,occurred_on="2026-11-10",due_on="2026-11-20",
+              owner_dept_id=200001,helper_dept_ids=[300001])
+    tid=workflow.create_task(conn,"zhangwei",data)["id"]
+    def row():
+        return workflow.get_task_row_or_404(conn,tid)
+    def act(uid,action,**kw):
+        workflow.apply_action(conn,tid,uid,action=action,version=row()["version"],**kw)
+        assert not jobs.dispatch_pending(conn)["failed"]
+    assert row()["stage"]=="pending_assign"
+    assert jobs.dispatch_pending(conn)["sent"]==2 and set(receivers)=={"liqiang","other"}
+    for uid in ["zhangwei","other","liqiang"]:
+        with pytest.raises(workflow.AppError):
+            act("liqiang","assign",assignee_id=uid)
+    act("liqiang","assign",assignee_id="wangfang")
+    assert "wangfang" in receivers
+    act("wangfang","report",note="阶段进展")
+    act("liqiang","confirm_progress",note="同意")
+    with pytest.raises(workflow.AppError):
+        act("wangfang","amend",payload={"due_on":"2026-12-20"},note="改期")
+    act("zhangwei","amend",payload={"due_on":"2026-12-20"},note="延期核定")
+    assert row()["due_on"]=="2026-12-20"
+    for reject in ("liqiang","zhangwei",None):
+        fid=conn.execute("""INSERT INTO files(storage_key,name,uploader_id,purpose,task_id,size,created_at)
+            VALUES(?,'证明.txt','wangfang','proof',?,10,CURRENT_TIMESTAMP) RETURNING id""",
+            ("live-proof-"+str(reject),tid)).fetchone()["id"]
+        act("wangfang","submit_close",note="完成",file_ids=[fid])
+        if reject!="liqiang":
+            act("liqiang","approve_dept",note="同意")
+        if reject:
+            act(reject,"reject",note="补充说明")
+    act("zhangwei","approve_final",note="同意")
+    assert row()["stage"]=="closed" and "zhangwei" in receivers
+    assert board.report(conn,{"label":"全公司","ids":None},now_bj().date(),None,"all")["totals"]["closed"]==1
+    ids.remove("liqiang")
+    live.refresh(conn,force=True)
+    assert not workflow.user_context(conn,"liqiang")
+    with pytest.raises(workflow.AppError):
+        workflow.create_task(conn,"zhangwei",data)
+    assert row()["stage"]=="closed"
+
+def test_visibility_and_message_delivery(monkeypatch):
+    from app import live
+    replies={"agent/get":{"agentid":42,"allow_userinfos":{"user":[{"userid":"direct"}]},
+                         "allow_partys":{"partyid":[2]},"allow_tags":{"tagid":[9]}},
+             "user/simplelist":{"userlist":[{"userid":"department"}]},
+             "tag/get":{"userlist":[{"userid":"tagged"}]},
+             "message/send":{"unlicenseduser":"direct"}}
+    monkeypatch.setattr(config,"MDM_LIVE",True)
+    monkeypatch.setattr(config,"WECOM_AGENT_ID","42")
+    monkeypatch.setattr(wecom,"get_access_token",lambda:"test")
+    monkeypatch.setattr(wecom,"_require_configured",lambda:None)
+    monkeypatch.setattr(wecom,"_request_json",lambda method,path,**kwargs:replies[path[9:]])
+    assert live.visible_ids()=={"direct","tagged","department"}
+    with pytest.raises(wecom.WecomError):
+        wecom.send_text("direct","test")
+    replies["agent/get"]["close"]=1
+    with pytest.raises(wecom.WecomError):
+        live.visible_ids()
+
+def test_live_response_delivers_after_commit(client,conn,monkeypatch):
+    from app import live
+    monkeypatch.setattr(config,"MDM_LIVE",True)
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    mdm.publish(conn,mdm.build(*pair_sample()),PILOTS)
+    monkeypatch.setattr(live,"visible_ids",lambda:{"zhangwei","liqiang","wangfang"})
+    live.refresh(conn,force=True)
+    sent=[]
+    monkeypatch.setattr(wecom,"is_configured",lambda:True)
+    monkeypatch.setattr(wecom,"send_text",lambda uid,msg:sent.append((uid,msg)))
+    from app.main import _workflow_response
+    import asyncio
+    monkeypatch.setattr(config,"DEV_MODE",False)
+    task=workflow.create_task(conn,"zhangwei",dict(title="通知验证",source="例会",type_id=2,
+        occurred_on="2026-10-02",due_on="2026-10-04",owner_dept_id=200001))
+    response=_workflow_response(conn,task,201)
+    assert response.status_code==201 and not sent
+    asyncio.run(response.background())
+    assert len(sent)==1 and sent[0][0]=="liqiang" and "通知验证" in sent[0][1]
+    assert jobs.flush_outbox()["sent"]==0

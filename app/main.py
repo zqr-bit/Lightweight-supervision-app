@@ -23,6 +23,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config, db, drafts, jobs, minutes, wecom, workflow
@@ -164,6 +165,9 @@ def page_user(request: Request, conn) -> dict:
     uid = read_session_userid(request)
     if not uid:
         raise PageRedirect(_login_redirect_url(request))
+    if config.MDM_LIVE:
+        from .live import refresh
+        refresh(conn)
     user = workflow.user_context(conn, uid)
     if not user:
         raise PageRedirect(_login_redirect_url(request))
@@ -176,6 +180,9 @@ def api_user(request: Request, conn) -> dict:
     uid = read_session_userid(request)
     if not uid:
         raise AppError(401, "UNAUTHENTICATED", "未登录或会话已过期，请重新登录")
+    if config.MDM_LIVE:
+        from .live import refresh
+        refresh(conn)
     user = workflow.user_context(conn, uid)
     if not user:
         raise AppError(401, "UNAUTHENTICATED", "账号不存在或已停用")
@@ -222,7 +229,6 @@ def base_ctx(request: Request, user: dict | None, *, active: str = "", banner_ti
         "banner_title": banner_title,
         "banner_summary": banner_summary,
         "show_ledger": can_manage,
-        "show_stats": can_manage,
         "is_home": request.url.path == "/",
         "current_path": request.url.path + (("?" + request.url.query) if request.url.query else ""),
         "notice": request.query_params.get("notice"),
@@ -425,6 +431,9 @@ def wecom_callback(request: Request, conn=Depends(get_conn), code: str = "", sta
         userid = wecom.get_userid_by_code(code)
     except wecom.WecomError as exc:
         return _error_page(request, 502, "WECOM_LOGIN_FAILED", f"企业微信登录失败：{exc}")
+    if config.MDM_LIVE:
+        from .live import refresh
+        refresh(conn, force=True)
     user = workflow.user_context(conn, userid)
     if not user:
         resp = _error_page(request, 403, "ACCOUNT_NOT_AVAILABLE",
@@ -483,7 +492,7 @@ def page_home(request: Request, conn=Depends(get_conn),
 @app.get("/ledger", response_class=HTMLResponse)
 def page_ledger(request: Request, conn=Depends(get_conn),
                 q: str = "", type_id: str = "", dept_id: str = "", bucket: str = "",
-                as_of: str = "", page: str = "1", stage: str = ""):
+                as_of: str = "", page: str = "1", stage: str = "", period: str = ""):
     user = page_user(request, conn)
     scope_depts = workflow.stats_scope_depts(conn, user)
     tid, did = _opt_int(type_id), _opt_int(dept_id)
@@ -496,14 +505,15 @@ def page_ledger(request: Request, conn=Depends(get_conn),
     if scope_depts is not None and not scope_depts:
         # 仅与本人相关（无管理范围）时不会进入台账页，此处兜底
         raise AppError(403, "FORBIDDEN", "你没有权限查看督办台账")
+    annual = period == "year" and bool(bucket and bucket != "overdue")
     page_size = 10
     res = workflow.list_tasks(conn, user, dept_id=did, type_id=tid, bucket=bucket or None,
                               as_of=as_of_date, q=q or None, page=page_no, page_size=page_size,
-                              stage=stage or None)
+                              stage=stage or None, annual=annual)
     total = res["total"]
     total_pages = max(1, math.ceil(total / page_size))
     base_params = {k: v for k, v in {"q": q, "type_id": tid, "dept_id": did, "bucket": bucket,
-                                     "stage": stage,
+                                     "stage": stage, "period": "year" if annual else "",
                                      "as_of": (as_of_date.isoformat() if bucket else "")}.items() if v not in (None, "")}
 
     def page_url(n: int) -> str:
@@ -523,7 +533,7 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         "has_prev": page_no > 1, "has_next": page_no < total_pages,
         "prev_url": page_url(page_no - 1), "next_url": page_url(page_no + 1),
         "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
-        "f_q": q, "f_type": tid, "f_dept": did, "f_bucket": bucket, "f_stage": stage,
+        "f_q": q, "f_type": tid, "f_dept": did, "f_bucket": bucket, "f_stage": stage, "annual": annual,
         "bucket_options": workflow.BUCKET_LABELS,
         "stage_options": workflow.STAGE_LABELS,
         "bucket_label": workflow.BUCKET_LABELS.get(bucket, ""),
@@ -541,7 +551,7 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
     if not user["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅战略经营部可新建督办事项")
     types = [t for t in workflow.list_task_types(conn) if t["active"]]
-    pilot = config.MDM_PILOTS is not None
+    pilot = config.MDM_PILOTS is not None and not config.MDM_LIVE
     if pilot:
         from . import trial
         depts, reviewer_json = trial.catalog(conn)
@@ -563,11 +573,14 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
     today = today_bj()
     ctx = base_ctx(request, user, active="new", banner_title="新建督办事项",
                    banner_summary="两人试用 · 使用中台在职名册模拟办理，不发消息、不生成正式督办单。" if pilot else "上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
+    if config.MDM_LIVE:
+        ctx["banner_summary"] = "正式派发将写入督办台账，并向相关人员发送企微消息。请核对主办和协办部门。"
+        samples = []
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
         "reviewer_json": reviewer_json,
         "draft": drafts.load(conn,user["userid"],"new"),
-        "pilot_trial": pilot,
+        "pilot_trial": pilot, "live_mode": config.MDM_LIVE,
         "helper_names": {k: [v["name"]] if v else [] for k,v in reviewer_json.items()} if pilot else {
             str(d["dept_id"]): [m["name"] for m in workflow.helper_recipients(conn, d["dept_id"])]
             for d in depts
@@ -680,9 +693,10 @@ def page_task_review(request: Request, conn=Depends(get_conn), task_id: int = 0)
     return render(request, "task_review.html", ctx)
 
 
+@app.get("/stats", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/board", response_class=HTMLResponse)
 def page_board(request: Request, conn=Depends(get_conn), as_of: str = "", dept_id: str = "",
-               period: str = "year"):
+               period: str = "", type_id: str = ""):
     from . import board
     user = page_user(request, conn)
     today = today_bj()
@@ -692,56 +706,15 @@ def page_board(request: Request, conn=Depends(get_conn), as_of: str = "", dept_i
     ctx = base_ctx(request, user, active="board")
     if dept_id and not _opt_int(dept_id):
         raise AppError(422, "INVALID_DEPT", "请选择有效部门")
-    ctx.update(board.report(conn, user["board_access"], day, _opt_int(dept_id), period))
+    if not user["board_access"] and request.url.path == "/stats":
+        raise AppError(403, "FORBIDDEN", "你没有权限查看统计分析")
+    period = period or ("all" if request.url.path == "/stats" else "year")
+    ctx.update(board.report(conn, user["board_access"], day, _opt_int(dept_id), period, _opt_int(type_id)))
+    ctx["types"] = workflow.list_task_types(conn)
+    ctx["years"] = range(today.year, min(today.year - 5, day.year) - 1, -1)
+    ctx["can_drill"] = ctx["show_ledger"] and (workflow.stats_scope_depts(conn, user) == user["board_access"]["ids"])
     ctx["today"] = today.isoformat()
     return render(request, "board.html", ctx)
-
-
-@app.get("/stats", response_class=HTMLResponse)
-def page_stats(request: Request, conn=Depends(get_conn), as_of: str = "", dept_id: str = "", type_id: str = ""):
-    user = page_user(request, conn)
-    if not (user["is_admin"] or user["is_exec"] or user["managed_dept_ids"]):
-        raise AppError(403, "FORBIDDEN", "你没有权限查看统计分析")
-    restrict = workflow.stats_scope_depts(conn, user)
-    did, tid = _opt_int(dept_id), _opt_int(type_id)
-    as_of_date = _opt_date(as_of) or today_bj()
-    if restrict is not None and did is not None and did not in restrict:
-        raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的统计")
-    stats = workflow.compute_stats(conn, as_of_date, did, tid, restrict_dept_ids=restrict)
-    depts_all = workflow.dept_options(conn)
-    dept_choices = [d for d in depts_all if restrict is None or d["dept_id"] in restrict]
-    types = [t for t in workflow.list_task_types(conn)]
-
-    def ledger_url(bucket: str, dept: int | None = None, typ: int | None = None) -> str:
-        params = {"bucket": bucket, "as_of": stats["as_of"]}
-        d_val = dept if dept is not None else did
-        t_val = typ if typ is not None else tid
-        if d_val:
-            params["dept_id"] = d_val
-        if t_val:
-            params["type_id"] = t_val
-        return "/ledger?" + urlencode(params)
-
-    def stats_url(dept: int | None = None, typ: int | None = None) -> str:
-        params = {"as_of": stats["as_of"]}
-        d_val = dept if dept is not None else did
-        t_val = typ if typ is not None else tid
-        if d_val:
-            params["dept_id"] = d_val
-        if t_val:
-            params["type_id"] = t_val
-        return "/stats?" + urlencode(params)
-
-    ctx = base_ctx(request, user, active="stats", banner_title="统计分析",
-                   banner_summary=workflow.stats_banner_summary(stats))
-    ctx.update({
-        "stats": stats, "t": stats["totals"], "dept_rows": stats["by_dept"], "type_rows": stats["by_type"],
-        "types": types, "dept_choices": dept_choices, "f_dept": did, "f_type": tid,
-        "f_as_of": stats["as_of"], "today_iso": today_bj().isoformat(),
-        "ledger_url": ledger_url, "stats_url": stats_url,
-        "scope_note": "全公司" if restrict is None else "本人负责部门",
-    })
-    return render(request, "stats.html", ctx)
 
 
 def _config_notifications(conn, limit: int = 60) -> list[dict]:
@@ -903,20 +876,27 @@ def api_save_draft(request: Request, key: str, conn=Depends(get_conn), payload: 
     return drafts.save(conn, api_user(request,conn), key, payload)
 
 
+def _workflow_response(conn, result, status=200):
+    # The committed outbox survives a worker restart. The timer retries delivery.
+    if config.MDM_LIVE and not config.DEV_MODE:
+        return JSONResponse(result, status_code=status, background=BackgroundTask(jobs.flush_outbox))
+    if config.DEV_MODE:
+        jobs.dispatch_pending(conn)
+    return JSONResponse(result, status_code=status)
+
+
 @app.post("/api/v1/tasks")
 def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     user = api_user(request, conn)
     res = workflow.create_task(conn, user["userid"], payload, request_id=request.headers.get("Idempotency-Key"))
-    if config.DEV_MODE:
-        jobs.dispatch_pending(conn)
-    return JSONResponse(res, status_code=201)
+    return _workflow_response(conn, res, 201)
 
 
 @app.post("/api/v1/tasks/trial")
 def api_trial(request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
     from . import trial
     user = api_user(request, conn)
-    if config.MDM_PILOTS is None or not user["can_create"]:
+    if config.MDM_LIVE or config.MDM_PILOTS is None or not user["can_create"]:
         raise AppError(403, "FORBIDDEN", "仅试用建单人员可试跑")
     return trial.run(conn, payload.get("items"))
 
@@ -928,9 +908,7 @@ def api_create_tasks_batch(request: Request, conn=Depends(get_conn), payload: di
         raise AppError(403,"ACCOUNT_CHANGED","登录账号已切换，请重新打开页面")
     res = workflow.create_tasks_batch(conn, user["userid"], payload.get("items"),
                                       request_id=request.headers.get("Idempotency-Key") or payload.get("request_id"))
-    if config.DEV_MODE:
-        jobs.dispatch_pending(conn)
-    return JSONResponse(res, status_code=201)
+    return _workflow_response(conn, res, 201)
 
 
 @app.get("/api/v1/tasks")
@@ -962,9 +940,7 @@ def api_amend_task(request: Request, task_id: int, conn=Depends(get_conn), paylo
         conn, task_id, user["userid"], action="amend", version=version,
         note=payload.get("note"), reviewer_id=payload.get("reviewer_id"), payload=payload,
     )
-    if config.DEV_MODE:
-        jobs.dispatch_pending(conn)
-    return res
+    return _workflow_response(conn, res)
 
 
 @app.post("/api/v1/tasks/{task_id}/actions")
@@ -980,9 +956,7 @@ def api_task_action(request: Request, task_id: int, conn=Depends(get_conn), payl
         file_ids=payload.get("file_ids"), reviewer_id=payload.get("reviewer_id"),
         payload=payload,
     )
-    if config.DEV_MODE:
-        jobs.dispatch_pending(conn)
-    return res
+    return _workflow_response(conn, res)
 
 
 @app.get("/api/v1/stats")
@@ -1053,9 +1027,7 @@ def api_jobs_sync_reviewers(request: Request, conn=Depends(get_conn), payload: d
     user = api_user(request, conn)
     dept_id = payload.get("dept_id") if isinstance(payload, dict) else None
     res = workflow.sync_open_reviewers(conn, user["userid"], dept_id=dept_id)
-    if config.DEV_MODE:
-        jobs.dispatch_pending(conn)
-    return res
+    return _workflow_response(conn, res)
 
 
 @app.get("/api/v1/notifications")

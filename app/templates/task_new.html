@@ -343,13 +343,13 @@
     var rv = reviewerMap[String(item.owner_dept_id)];
     if (rv && !rv.has_assignees) {
       hint.classList.add('is-warn');
-      hint.textContent = (pilot ? '负责人 · '+rv.name+'。' : '') + '暂无可指定经办人，请更换部门或联系管理员补充人员。';
+      hint.textContent = (pilot ? '负责人 · '+rv.name+'。' : '') + '{{ '请将本部门经办人加入企微可见范围，并保留独立复核人。' if live_mode else '暂无可指定经办人，请更换部门或联系管理员补充人员。' }}';
     } else if (rv) {
       hint.classList.add('is-ok');
       hint.textContent = pilot ? '中台部门负责人 · '+rv.name : '待 ' + rv.name + '（' + rv.source_label + '）指定经办人。';
     } else {
       hint.classList.add('is-warn');
-      hint.textContent = '该部门未设置部门负责人，无法派发。';
+      hint.textContent = '{{ '请检查中台负责人及其企微应用可见范围。' if live_mode else '该部门未设置部门负责人，无法派发。' }}';
     }
     if (pilot && rv?.sections) {
       hint.textContent += ' · 在职人数 ' + Object.entries(rv.sections).map(([name,n]) => name + ' ' + n + ' 人').join('，');

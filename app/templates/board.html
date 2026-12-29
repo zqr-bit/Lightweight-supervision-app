@@ -1,81 +1,112 @@
 {% extends "base.html" %}
 {% block title %}经营看板 · {{ scope_label }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/board.css?v=3">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/board.css?v=5">{% endblock %}
 {% macro pct(v) -%}{{ ('%.1f'|format(v)).removesuffix('.0') ~ '%' if v is not none else '—' }}{%- endmacro %}
+{% macro metric(bucket,n,did=selected,tid=selected_type) -%}
+{% if can_drill and n %}<a href="/ledger?bucket={{ bucket }}&amp;as_of={{ as_of }}&amp;period={{ period }}{% if did %}&amp;dept_id={{ did }}{% endif %}{% if tid %}&amp;type_id={{ tid }}{% endif %}">{{ n }}</a>{% else %}{{ n }}{% endif %}
+{%- endmacro %}
+{% macro breakdown(r,did,tid) %}
+<div class="bd-break">
+{% for label,bucket,n in [('如期闭环','on_time',r.on_time),('超期闭环','late_closed',r.overdue_closed),('逾期未闭环','overdue_open',r.overdue_open),('未到期','not_due',r.not_due)] %}
+<span>{{ label }} <b>{{ metric(bucket,n,did,tid) }}</b></span>
+{% endfor %}
+</div>
+{% endmacro %}
 {% block content %}
 {% set t=totals %}
-<div class="overview">
-  <input class="ov-radio" type="checkbox" id="compact">
-  <script>document.getElementById("compact").checked=window.matchMedia("(max-width: 980px)").matches;</script>
-  <header class="ov-head">
-    <div><h1>经营看板</h1><span>{{ scope_label }}{% for d in choices if selected==d.dept_id %} · {{ d.name }}{% endfor %}</span></div>
-    <label for="compact" class="ov-switch" aria-label="切换报表视图"></label>
-    <details class="ov-filter" {{ 'open' if selected and not departments }}>
-      <summary>{{ '年累计' if period=='year' else '历年累计' }}　截至 {{ as_of }} <span>筛选 ⌄</span></summary>
-      <form action="/board" method="get">
-        <label>统计周期<select class="select" name="period"><option value="year">本年累计</option><option value="all" {{ 'selected' if period=='all' }}>历年累计</option></select></label>
-        <label>统计日<input class="input" type="date" name="as_of" value="{{ as_of }}" max="{{ today }}" required></label>
-        {% if choices|length>1 or selected %}
-        <label>主办部门<select class="select" name="dept_id">
-          <option value="">全部部门</option>
-          {% for d in choices %}<option value="{{ d.dept_id }}" {{ 'selected' if selected==d.dept_id }}>{{ d.name }}</option>{% endfor %}
-        </select></label>
-        {% endif %}
-        <div><a href="/board">重置</a><button class="btn btn-primary">应用筛选</button></div>
-      </form>
+<div class="bd">
+<header class="bd-top">
+  <div><h1>经营看板</h1><span>{{ scope_label }}</span></div>
+  <form action="/board" id="reportFilters">
+    <select aria-label="统计年度" id="reportYear">
+      {% for year in years %}<option value="{{ year }}" {{ 'selected' if period=='year' and year|string==as_of[:4] }}>{{ year }} 年</option>{% endfor %}
+      <option value="all" {{ 'selected' if period=='all' }}>历年累计</option>
+    </select>
+    <input type="hidden" name="period" value="{{ period }}">
+    <details class="bd-filter" {{ 'open' if selected and not departments }}>
+      <summary>筛选{{ ' · ' ~ ((1 if selected else 0)+(1 if selected_type else 0)) if selected or selected_type }} ▾</summary>
+      <div>
+        <label>统计日<input type="date" name="as_of" value="{{ as_of }}" max="{{ today }}" required></label>
+        <label>主办部门<select name="dept_id"><option value="">全部部门</option>
+        {% for d in choices %}<option value="{{ d.dept_id }}" {{ 'selected' if selected==d.dept_id }}>{{ d.name }}</option>{% endfor %}</select></label>
+        <label>事项分类<select name="type_id"><option value="">全部分类</option>
+        {% for g in types %}<option value="{{ g.id }}" {{ 'selected' if selected_type==g.id }}>{{ g.name }}</option>{% endfor %}</select></label>
+        <footer><a href="/board">重置</a><button class="btn btn-primary">应用筛选</button></footer>
+      </div>
     </details>
-  </header>
-
-  {% include "board_sheet.html" %}
-  <section class="ov-summary" aria-label="闭环概览">
-    <div class="ov-main">
-      <div class="ov-ring" aria-hidden="true" style="--rate:{{ t.close_rate or 0 }}%"></div>
-      <div><span>到期闭环率</span><strong>{{ pct(t.close_rate) }}</strong></div>
-    </div>
-    {% for label,value in [('累计事项',t.tasks),('已到期',t.expired),('已闭环',t.closed),('到期未闭环',t.expired-t.closed)] %}
-    <div><span>{{ label }}</span><strong class="{{ 'ov-late' if loop.last and value }}">{{ value }}</strong></div>
-    {% endfor %}
-  </section>
-
-  <section class="ov-panel">
-  {% if not t.tasks %}
-    <div class="ov-empty"><h2>暂无正式事项</h2><p>当前统计范围内没有正式督办单，试跑数据不计入看板。</p></div>
-  {% else %}
-    <input type="radio" class="ov-radio" id="ovDept" name="view" checked>
-    <input type="radio" class="ov-radio" id="ovType" name="view">
-    <div class="ov-tabs">
-      <label for="ovDept">部门进度</label>
-      <label for="ovType">事项分类</label>
-      <small>如期闭环率　<b>{{ pct(t.on_time_rate) }}</b></small>
-    </div>
-    {% for rows,kind,title in [(departments,'dept','主办部门'),(groups,'type','事项类型')] %}
-    <div class="ov-rows ov-{{ kind }}">
-      <div class="ov-grid ov-columns"><span>{{ title }}</span><span>闭环率</span><span>已闭环 / 到期</span><span>如期闭环率</span><span>到期未闭环</span></div>
-      {% for d in rows|sort(attribute='overdue_open',reverse=true) %}
-      <details class="ov-item">
-        <summary class="ov-grid">
-          <strong>{{ d.name }}</strong>
-          <span class="ov-meter"><i><i style="width:{{ d.close_rate or 0 }}%"></i></i>{{ pct(d.close_rate) }}</span>
-          <span class="ov-count">{{ d.closed }} / {{ d.expired }}<em> 已闭环</em></span>
-          <span class="ov-punctual">{{ pct(d.on_time_rate) }}</span>
-          <span class="ov-rest {{ 'ov-late' if d.expired>d.closed }}"><em>未闭环 </em>{{ d.expired-d.closed }}</span>
-        </summary>
-        <div class="ov-detail">
-          <p>累计 {{ d.tasks }} 项　未到期 {{ d.not_due }} 项　已逾期未闭 {{ d.overdue_open }} 项</p>
-          <p>如期关闭 {{ d.on_time }} 项　超期关闭 {{ d.overdue_closed }} 项　如期闭环率 {{ pct(d.on_time_rate) }}</p>
-          {% if kind=='dept' %}
-          <h3>部门分类闭环率</h3>
-          {% for g in groups %}{% set cell=d.cells.get(g.type_id) %}
-          {% if cell %}<div><span>{{ g.name }}</span><span>{{ cell.closed }} / {{ cell.expired }}</span><b>{{ pct(cell.close_rate) }}</b></div>{% endif %}
-          {% endfor %}
-          {% endif %}
-        </div>
-      </details>
-      {% endfor %}
-    </div>
-    {% endfor %}
-  {% endif %}
-  </section>
-  <details class="ov-explain"><summary>统计口径</summary><p>按产生日期和主办部门统计，协办不重复计算，已作废和试跑事项除外。已闭环仅计统计日已到期且已销号的事项。闭环率与如期闭环率的分母均为已到期数，没有到期事项时显示“—”。</p></details>
+  </form>
+</header>
+<div class="bd-time">{{ as_of[:4] ~ ' 年累计' if period=='year' else '历年累计' }} · 截至 {{ as_of }}
+{% for d in choices if selected==d.dept_id %} · {{ d.name }}{% endfor %}{% for g in types if selected_type==g.id %} · {{ g.name }}{% endfor %}
+{% if selected or selected_type or as_of!=today or period=='all' %}<a href="/board">重置</a>{% endif %}</div>
+<section class="bd-over" aria-label="闭环概览">
+ <div class="bd-main">
+   <div class="bd-ring" style="--rate:{{ t.close_rate or 0 }}%"><strong>{{ pct(t.close_rate) }}</strong></div>
+   <div><b>到期闭环率</b><small>如期闭环率 {{ pct(t.on_time_rate) }}</small></div>
+ </div>
+ <div class="bd-numbers">
+   <div>累计事项<strong>{{ t.tasks }}</strong><small>未到期 {{ metric('not_due',t.not_due) }}</small></div>
+   <div>已到期<strong>{{ metric('due',t.expired) }}</strong><small>占比 {{ pct(100*t.expired/t.tasks if t.tasks else none) }}</small></div>
+   <div>已闭环<strong>{{ metric('closed',t.closed) }}</strong><small>如期闭环 {{ metric('on_time',t.on_time) }}</small></div>
+   <div>到期未闭环<strong class="{{ 'bd-warn' if t.expired>t.closed }}">{{ t.expired-t.closed }}</strong><small>已逾期 {{ metric('overdue_open',t.overdue_open) }}</small></div>
+ </div>
+</section>
+{% if t.tasks %}
+<div class="bd-grid">
+<section class="bd-panel">
+ <header><h2>部门明细</h2><select id="orderBy" aria-label="部门排序"><option value="due">按到期数</option><option value="open">未闭环优先</option><option value="rate">闭环率从低到高</option></select></header>
+ <div class="bd-line bd-head"><span>主办部门</span><span>闭环率</span><span>闭环 / 到期</span><span>如期闭环率</span><span>未闭环</span></div>
+ <div id="deptRows">
+ {% for d in departments %}
+ <details data-due="{{ loop.index }}" data-open="{{ d.closed-d.expired }}" data-rate="{{ d.close_rate if d.expired else 101 }}">
+  <summary class="bd-line">
+    <b>{{ d.name }}</b><span class="bd-progress"><i style="--rate:{{ d.close_rate or 0 }}%"></i>{{ pct(d.close_rate) }}</span>
+    <span><em>闭环 / 到期 </em>{{ d.closed }} / {{ d.expired }}</span><span><em>如期 </em>{{ pct(d.on_time_rate) }}</span>
+    <span class="{{ 'bd-warn' if d.expired>d.closed }}"><em>未闭环 </em>{{ d.expired-d.closed }}</span>
+  </summary>
+  <div class="bd-more">{{ breakdown(d,d.dept_id,selected_type) }}
+    <h3>部门分类闭环率</h3>
+    {% for g in groups %}{% set c=d.cells.get(g.type_id) %}{% if c %}
+    <div class="bd-cell"><span>{{ g.name }}</span><span>{{ metric('closed',c.closed,d.dept_id,g.type_id) }} / {{ metric('due',c.expired,d.dept_id,g.type_id) }}</span><b>{{ pct(c.close_rate) }}</b></div>
+    {% endif %}{% endfor %}
+  </div>
+ </details>
+ {% endfor %}
+ </div>
+</section>
+<section class="bd-panel bd-types">
+ <header><h2>事项分类</h2><small>闭环 / 到期</small></header>
+ {% for g in groups %}
+ <details>
+  <summary><b>{{ g.name }}</b><span>{{ g.closed }} / {{ g.expired }}</span><i style="--rate:{{ g.close_rate or 0 }}%"></i><strong>{{ pct(g.close_rate) }}</strong></summary>
+  <div class="bd-more">如期闭环率 {{ pct(g.on_time_rate) }}{{ breakdown(g,selected,g.type_id) }}</div>
+ </details>
+ {% endfor %}
+</section>
 </div>
+{% else %}
+<section class="bd-panel bd-empty"><h2>暂无正式事项</h2><p>当前范围没有正式督办事项，试跑数据不计入看板。</p>
+{% if selected or selected_type or period=='year' %}<a href="/board?period=all">查看历年累计</a>{% endif %}</section>
+{% endif %}
+<details class="bd-note"><summary>统计口径</summary>按产生日期和主办部门统计，协办不重复计算，排除作废和试跑事项。闭环率和如期闭环率均以已到期事项为分母，没有到期事项时显示“—”。到期未闭环包含今天到期但尚未销号的事项。</details>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const filters = document.getElementById('reportFilters');
+document.getElementById('reportYear').onchange = function () {
+  const date = filters.elements.as_of;
+  filters.elements.period.value = this.value === 'all' ? 'all' : 'year';
+  date.value = this.value === 'all' || this.value === date.max.slice(0,4) ? date.max : this.value + '-12-31';
+  window.location.assign('/board?' + new URLSearchParams(new FormData(filters)));
+};
+document.addEventListener('click', e => {
+  if (!filters.contains(e.target)) filters.querySelector('details').open = false;
+});
+document.getElementById('orderBy')?.addEventListener('change', function () {
+  const list = document.getElementById('deptRows');
+  [...list.children].sort((a,b) => a.dataset[this.value]-b.dataset[this.value] || a.dataset.due-b.dataset.due)
+    .forEach(row => list.append(row));
+});
+</script>
 {% endblock %}

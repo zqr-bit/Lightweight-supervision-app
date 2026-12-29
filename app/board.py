@@ -12,7 +12,7 @@ def scope(conn, user):
     if user["is_admin"]:
         return {"label": "全公司", "ids": None}
     if config.MDM_PILOTS is None:
-        if workflow.org_settings(conn)["strategy_dept_id"] in user["dept_ids"]:
+        if (user.get("is_exec_all") and not user["exec_scopes"]) or workflow.org_settings(conn)["strategy_dept_id"] in user["dept_ids"]:
             return {"label": "全公司", "ids": None}
         managed = sorted(set(user["leader_dept_ids"] + user["exec_scopes"]))
         if managed:
@@ -47,21 +47,21 @@ def scope(conn, user):
     return None
 
 
-def report(conn, access, day, dept, period):
+def report(conn, access, day, dept, period, type_id=None):
     if not access or (dept is not None and access["ids"] is not None and dept not in access["ids"]):
         raise workflow.AppError(403, "FORBIDDEN", "无权查看此范围的经营看板")
     if period not in ("year", "all"):
         raise workflow.AppError(422, "INVALID_PERIOD", "请选择有效统计周期")
-    data = workflow.compute_stats(conn, day, restrict_dept_ids=access["ids"],
+    data = workflow.compute_stats(conn, day, type_id=type_id, restrict_dept_ids=access["ids"],
         since=day.replace(month=1,day=1) if period == "year" else None, matrix=True)
     choices = data["by_dept"]
     if dept is not None:
-        data = workflow.compute_stats(conn, day, dept_id=dept, restrict_dept_ids=access["ids"],
+        data = workflow.compute_stats(conn, day, dept_id=dept, type_id=type_id, restrict_dept_ids=access["ids"],
             since=day.replace(month=1,day=1) if period=="year" else None, matrix=True)
     if not data["by_type"]:
         data["by_type"] = [dict(workflow._acc_finalize(workflow._empty_acc()),
                                 type_id=t["id"], name=t["name"])
-                           for t in workflow.list_task_types(conn) if t["active"]]
+                           for t in workflow.list_task_types(conn) if t["active"] and (not type_id or t["id"]==type_id)]
     return dict(scope_label=access["label"], totals=data["totals"], departments=data["by_dept"],
-                groups=data["by_type"], choices=choices, selected=dept, period=period,
+                groups=data["by_type"], choices=choices, selected=dept, selected_type=type_id, period=period,
                 peak=max([1]+[d["expired"] for d in data["by_dept"]]), as_of=day.isoformat())

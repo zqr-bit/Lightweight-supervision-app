@@ -60,13 +60,14 @@ WECOM_API_BASE = os.environ.get("WECOM_API_BASE", "https://qyapi.weixin.qq.com")
 REMINDER_SCAN_MINUTES = 5
 
 # Missing setting keeps legacy installations unchanged. Invalid pilot settings deny access.
+MDM_LIVE = os.getenv("MDM_LIVE") == "1"
 MDM_PILOTS = None
-if "MDM_PILOTS" in os.environ or "MDM_BASE_URL" in os.environ:
+if MDM_LIVE or "MDM_PILOTS" in os.environ or "MDM_BASE_URL" in os.environ:
     MDM_PILOTS = frozenset(v.strip() for v in os.getenv("MDM_PILOTS", "").split(",") if v.strip())
 
 
 def pilot_allowed(userid):
     if MDM_PILOTS is None:
         return True
-    return (len(MDM_PILOTS) == 2 and userid in MDM_PILOTS
+    return (bool(userid) and (MDM_LIVE or (len(MDM_PILOTS) == 2 and userid in MDM_PILOTS))
             and not any(ch in userid for ch in "|@,") and not any(ch.isspace() for ch in userid))

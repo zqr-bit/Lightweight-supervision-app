@@ -550,11 +550,24 @@ def dispatch_pending(conn, now: datetime | None = None, limit: int = 200) -> dic
 # 对外入口
 # ---------------------------------------------------------------------------
 
+def flush_outbox():
+    from .live import refresh
+    conn = db.get_conn()
+    try:
+        refresh(conn)
+        return dispatch_pending(conn)
+    finally:
+        conn.close()
+
+
 def run_reminders(now: datetime | None = None) -> dict:
     """生成提醒 + 发送待发消息（含此前遗留的待发/失败消息）。"""
     now = now or now_bj()
     conn = db.get_conn()
     try:
+        if config.MDM_LIVE:
+            from .live import refresh
+            refresh(conn)
         reason = delivery_block(conn)
         if reason:
             return {"now":to_iso(now), "blocked":reason, "phase":"before_scan", "scanned":0,

@@ -139,17 +139,17 @@ def download():
 
 
 def publish(conn, directory, pilots):
-    """Refresh a separate directory. No creation of users, memberships or roles."""
-    from . import db
+    """Publish the weekly roster and refresh existing live memberships atomically."""
+    from . import db, config
     units, staff = directory
-    if len(set(pilots)) != 2 or len(pilots) != 2:
+    if not config.MDM_LIVE and (len(set(pilots)) != 2 or len(pilots) != 2):
         raise ValueError("试用仅允许两个明确指定的账号")
     with db.tx(conn):
         live = {r["userid"]: r["name"] for r in conn.execute(
             "SELECT userid,name FROM users WHERE active=1").fetchall()}
-        if set(live) != set(pilots):
+        if not config.MDM_LIVE and set(live) != set(pilots):
             raise ValueError("试用名单必须和现有两个账号完全一致")
-        for uid in pilots:
+        for uid in (() if config.MDM_LIVE else pilots):
             if profile(directory, uid)["name"] != live[uid]:
                 raise ValueError("试用成员姓名与中台不一致")
         conn.execute("DELETE FROM md_pairs")
@@ -167,6 +167,10 @@ def publish(conn, directory, pilots):
         for code, fields in staff.items():
             conn.execute("""INSERT INTO md_staff (employee_code,wecom_id,name,unit_code)
                             VALUES (?,?,?,?)""", (code, *fields))
+        if config.MDM_LIVE:
+            from .live import project
+            project(conn, set(live))
+            conn.execute("DELETE FROM app_settings WHERE key='mdm_visible_at'")
     return {"units": len(units), "staff": len(staff), "merged": len(pairs),
             "pending_review": sum("review" in (p.head_status,p.executive_status) for p in pairs.values()),
             "unresolved_heads": sum(v[2]=="n" and not v[3] for v in units.values()),
@@ -180,11 +184,11 @@ def main():
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     pilots = config.MDM_PILOTS
-    if not pilots or len(pilots) != 2:
+    if not config.MDM_LIVE and (not pilots or len(pilots) != 2):
         raise SystemExit("请先配置两名试用成员")
     try:
         directory = download()
-        for uid in pilots:
+        for uid in (() if config.MDM_LIVE else pilots):
             profile(directory, uid)
         if not args.apply:
             print("试用账号已匹配，未写入", len(directory[0]), len(directory[1]))

@@ -351,6 +351,9 @@ def assignee_candidates(conn, dept_id: int, reviewer_id: str) -> list[dict]:
           (NOT EXISTS (SELECT 1 FROM roles r WHERE r.userid=u.userid AND r.role='exec')
            AND NOT EXISTS (SELECT 1 FROM memberships e WHERE e.userid=u.userid AND e.dept_id=?)))
         ORDER BY m.is_leader DESC,u.userid""", (dept_id,reviewer_id,exec_dept)).fetchall()
+    if config.MDM_LIVE and not isinstance(conn, db.Rehearsal):
+        admins = set(list_active_admins(conn)) - {reviewer_id}
+        return [dict(r) for r in rows if not r["is_leader"] and admins - {r["userid"]}]
     return [dict(r) for r in rows]
 
 
@@ -1112,7 +1115,7 @@ def _as_of_tasks(cutoff):
 def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None,
                dept_id: int | None = None, type_id: int | None = None,
                bucket: str | None = None, as_of: str | date | None = None,
-               q: str | None = None, page: int = 1, page_size: int = 20,
+               q: str | None = None, page: int = 1, page_size: int = 20, annual: bool = False,
                today: date | None = None) -> dict:
     today = today or today_bj()
     page = max(1, int(page or 1))
@@ -1148,6 +1151,9 @@ def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None
                 raise AppError(422, "VALIDATION_ERROR", "as_of 日期格式应为 YYYY-MM-DD")
         where.append(BUCKET_SQL[bucket])
         if bucket != "overdue":
+            if annual:
+                where.append("t.occurred_on >= :year_start")
+                named["year_start"] = as_of_date.replace(month=1, day=1).isoformat()
             where.append("t.occurred_on <= :as_of")
             # 统计清单按主办部门归属，普通台账仍展示有权查看的协办事项。
             scope = stats_scope_depts(conn, user)
@@ -1351,7 +1357,7 @@ def create_tasks_batch(conn, actor_id: str, items, now: datetime | None = None,
 
 
 def _dispatch(conn, actor_id, items, now, notify, request_id, *, single):
-    if config.MDM_PILOTS is not None and not isinstance(conn, db.Rehearsal):
+    if config.MDM_PILOTS is not None and not config.MDM_LIVE and not isinstance(conn, db.Rehearsal):
         raise AppError(409, "TRIAL_ONLY", "两人试用期间仅支持隔离试跑，未正式派发")
     now = now or now_bj()
     if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id)):
@@ -1689,6 +1695,9 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                               (assignee_id, task["owner_dept_id"])).fetchone()
             if not ok:
                 raise AppError(422, "VALIDATION_ERROR", "经办人须为主办部门在职成员")
+            if config.MDM_LIVE and assignee_id not in {r["userid"] for r in assignee_candidates(
+                    conn,task["owner_dept_id"],task["reviewer_id"])}:
+                raise AppError(422,"NO_ASSIGNEE","请指定可办理且有独立复核人的本部门经办人")
             new_stage = "working"
             updates["assignee_id"] = assignee_id
             ev_note = f"指派 {target['name']} 为经办人"

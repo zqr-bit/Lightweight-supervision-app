@@ -3,6 +3,7 @@
 {% block container_class %} container-wide{% endblock %}
 {% block content %}
 <form class="filter-bar ledger-filter" method="get" action="/ledger">
+  {% if annual %}<input type="hidden" name="period" value="year">{% endif %}
   <div class="filter-fields">
     <label class="filter-field filter-search">
       <span>关键字</span>
@@ -51,7 +52,7 @@
 
 {% if f_bucket %}
 <div class="bucket-strip">
-  当前清单：<strong>{{ bucket_label }}</strong> · 统计日 {{ f_as_of }}{% if f_bucket != "overdue" %} · 详情展示当前状态，启用变更记录前的历史可能不完整{% endif %}
+  当前清单：<strong>{{ bucket_label }}</strong> · {% if annual %}年度累计 · {% endif %}统计日 {{ f_as_of }}{% if f_bucket != "overdue" %} · 详情展示当前状态，启用变更记录前的历史可能不完整{% endif %}
   <a class="text-link" href="{{ clear_bucket_url }}">清除口径</a>
 </div>
 {% else %}
