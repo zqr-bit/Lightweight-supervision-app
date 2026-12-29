@@ -45,7 +45,7 @@ def test_board_math(conn, demo_db):
 def test_directory_board_scope(conn, monkeypatch):
     monkeypatch.setattr(config,"MDM_PILOTS",frozenset({"liqiang","wangfang"}))
     for did in ("11","12","13"):
-        conn.execute("""INSERT INTO md_units VALUES(?,?,'1','n',?,'matched',?,'matched')""",
+        conn.execute("""INSERT INTO md_units VALUES(?,?,'100000','n',?,'matched',?,'matched')""",
                      (did,"部门"+did, "A" if did=="11" else "C","B" if did!="13" else "C"))
     conn.execute("INSERT INTO md_staff VALUES('A','liqiang','李强','11')")
     conn.execute("INSERT INTO md_staff VALUES('B','wangfang','王芳','11')")

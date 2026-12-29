@@ -4,7 +4,7 @@ import os
 
 import httpx
 
-from .management import Units, pair_units, updated
+from .management import Units, management_root, pair_units, updated
 
 ORG = "organizationCode organizationName parentOrganizationCode isCompany existenceStatus personInChargeCode responsibleLeaderCode source updateAt"
 EMP = "employeeCode fullName enterpriseWechatAccount organizationCode employeeStatus"
@@ -112,6 +112,7 @@ def profile(directory, userid):
     if len(hits) != 1:
         raise ValueError("试用账号在在职名册中无唯一精确匹配")
     code, name, dept = hits[0]
+    dept = management_root(units, dept)
     label, parent, company, lead, status, executive, executive_status = units[dept]
     for pair in getattr(units, "pairs", {}).values():
         if dept in (pair.stock, pair.tech):

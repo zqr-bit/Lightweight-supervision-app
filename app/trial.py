@@ -20,10 +20,10 @@ def department_id(code):
 def catalog(conn):
     # One statement sees one weekly publication, including staff and heads.
     rows = conn.execute(DIRECTORY + """SELECT d.code,d.name,p.name AS parent,h.employee_code AS head,
-        h.name AS reviewer,s.employee_code AS worker,s.name AS employee
+        h.name AS reviewer,s.employee_code AS worker,s.name AS employee,s.is_shared
         FROM org_units d LEFT JOIN org_units p ON p.code=d.parent_code
         LEFT JOIN org_staff h ON d.head_status='matched' AND h.employee_code=d.head_code
-        LEFT JOIN org_staff s ON s.unit_code=d.code AND s.employee_code<>h.employee_code
+        JOIN org_staff s ON s.unit_code=d.code
         WHERE lower(d.is_company)='n' ORDER BY d.name,d.code,s.name,s.employee_code""").fetchall()
     labels = Counter({r["code"]:r["name"] for r in rows}.values())
     groups, reviewers = {}, {}
@@ -38,7 +38,14 @@ def catalog(conn):
                 source_label="中台部门负责人", members=[], has_assignees=False) if r["head"] else None
         rv = reviewers[str(did)]
         if rv and r["worker"]:
-            rv["members"].append(dict(id=key(r["worker"]), name=r["employee"]))
+            member = dict(id=key(r["worker"]), name=r["employee"])
+            if code in ("100005", "200005"):
+                section = "财务共享中心" if r["is_shared"] else "本部"
+                rv.setdefault("sections", {"本部": 0, "财务共享中心": 0})[section] += 1
+                member["section"] = section
+            if r["worker"] == r["head"]:
+                continue
+            rv["members"].append(member)
             rv["has_assignees"] = True
     for rv in reviewers.values():
         if rv:

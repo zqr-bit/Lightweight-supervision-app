@@ -20,8 +20,10 @@ def scope(conn, user):
         return None
 
     # The stored identity must still match the weekly in-service directory.
-    row = conn.execute(DIRECTORY + """SELECT s.employee_code, s.unit_code, a.value
-        FROM org_staff s LEFT JOIN app_settings a ON a.key='board_access_v1'
+    row = conn.execute(DIRECTORY + """SELECT s.employee_code, s.unit_code, a.value,
+        COALESCE(p.tech,raw.unit_code) AS direct_unit
+        FROM org_staff s JOIN md_staff raw ON raw.employee_code=s.employee_code
+        LEFT JOIN md_pairs p ON p.stock=raw.unit_code LEFT JOIN app_settings a ON a.key='board_access_v1'
         WHERE s.wecom_id=? AND s.name=?""", (user["userid"], user["name"])).fetchone()
     if not row:
         return None
@@ -34,7 +36,7 @@ def scope(conn, user):
         (head_code=? OR executive_code=? OR code=?)""", (employee,employee,row["unit_code"])).fetchall()
     managed, supervised = set(), set()
     for unit in units:
-        if unit["code"] == row["unit_code"] == settings.get("strategy") and unit["name"] == "战略经营部":
+        if unit["code"] == row["direct_unit"] == settings.get("strategy") and unit["name"] == "战略经营部":
             return {"label": "全公司", "ids": None}
         if unit["head_code"] == employee and unit["head_status"] == "matched":
             managed.add(department_id(unit["code"]))

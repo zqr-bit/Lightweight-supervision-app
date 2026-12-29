@@ -2313,15 +2313,31 @@ def compute_stats(conn, as_of: date | str | None = None, dept_id: int | None = N
             params.extend(restrict_dept_ids)
         else:
             where.append("1=0")
+    prefix = _as_of_tasks("?")
+    source = "dated_tasks t JOIN departments d ON d.dept_id=t.owner_dept_id"
+    name_col, sort_col = "d.name", "d.sort"
+    if config.MDM_PILOTS is not None and not isinstance(conn, db.Rehearsal):
+        # Aggregate before filtering, so a child cannot widen the viewer's scope.
+        prefix = DIRECTORY + ", " + prefix.removeprefix("WITH ") + """
+        , reporting_tasks AS (
+            SELECT t.id,t.stage,t.due_on,t.closed_at,t.type_id,t.assignee_id,t.occurred_on,
+                   COALESCE(CAST(r.target AS BIGINT),t.owner_dept_id) AS owner_dept_id,
+                   COALESCE(u.name,d.name) AS report_name,d.sort AS report_sort
+            FROM dated_tasks t JOIN departments d ON d.dept_id=t.owner_dept_id
+            JOIN org_routes r ON r.code=CAST(t.owner_dept_id AS TEXT)
+            LEFT JOIN org_units u ON u.code=r.target
+        ) """
+        source = "reporting_tasks t"
+        name_col, sort_col = "t.report_name", "t.report_sort"
     rows = conn.execute(
-        _as_of_tasks("?") + """SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
-                  d.name AS dept_name, d.sort AS dept_sort, tt.name AS type_name,
+        prefix + f"""SELECT t.id, t.stage, t.due_on, t.closed_at, t.owner_dept_id, t.type_id,
+                  {name_col} AS dept_name, {sort_col} AS dept_sort, tt.name AS type_name,
                   (SELECT MAX(e.created_at) FROM events e
                    WHERE e.task_id = t.id AND e.actor_id=t.assignee_id AND e.action='submit_close'
                      AND substr(e.created_at,1,10)<=? AND e.id>COALESCE((
                          SELECT MAX(r.event_id) FROM task_rounds r
                          WHERE r.task_id=t.id AND substr(r.changed_at,1,10)<=?),0)) AS last_submit_close_at
-           FROM dated_tasks t JOIN departments d ON d.dept_id = t.owner_dept_id
+           FROM {source}
            JOIN task_types tt ON tt.id = t.type_id
            WHERE """ + " AND ".join(where),
         params,

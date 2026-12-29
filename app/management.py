@@ -60,21 +60,45 @@ def pair_units(units, raw):
                               *choose("responsibleLeaderCode",5))
 
 
-# Common projection for dispatch, user identity and board permissions. No separate writes to users.
+# Use the two root organizations, not a broad name match against unrelated subsidiaries.
+# The Shanghai supply chain unit is kept even if its corporate flag changes.
+def management_root(units, code):
+    current = code
+    while current in units and current not in ("200074", "200077"):
+        name, parent, kind = units[current][:3]
+        if current != "600300" and (kind.lower() != "n" or name.endswith("公司") and not name.endswith("分公司")
+                                   or "项目公司" in name):
+            break
+        if parent in ("100000", "200000"):
+            return current
+        current = parent
+    return code
+
+
 DIRECTORY = """
-WITH org_staff AS (
-    SELECT s.employee_code, s.wecom_id, s.name, COALESCE(p.tech,s.unit_code) AS unit_code
-    FROM md_staff s LEFT JOIN md_pairs p ON p.stock=s.unit_code
+WITH RECURSIVE eligible AS (
+    SELECT code,parent_code FROM md_units WHERE code NOT IN ('100000','200000','200074','200077') AND
+        (code='600300' OR (lower(is_company)='n' AND replace(name,'项目公司','')=name
+         AND (substr(name,length(name)-1)<>'公司' OR substr(name,length(name)-2)='分公司')))
+), org_routes(code,target,is_shared) AS (
+    SELECT d.code,COALESCE(p.tech,d.code),0
+    FROM eligible d LEFT JOIN md_pairs p ON p.stock=d.code
+    WHERE d.parent_code IN ('100000','200000')
+    UNION ALL
+    SELECT d.code,r.target,CASE WHEN d.code IN ('100067','200067') THEN 1 ELSE r.is_shared END
+      FROM eligible d JOIN org_routes r ON r.code=d.parent_code
+), org_staff AS (
+    SELECT s.employee_code, s.wecom_id, s.name, r.target AS unit_code, r.is_shared
+    FROM md_staff s JOIN org_routes r ON r.code=s.unit_code
 ), org_units AS (
-    SELECT d.code,COALESCE(p.label,d.name) AS name,COALESCE(parent_pair.tech,d.parent_code) AS parent_code,
-           d.is_company,
+    SELECT d.code,COALESCE(p.label,d.name) AS name,d.parent_code,
+           'n' AS is_company,
            CASE WHEN p.tech IS NULL THEN d.head_code ELSE p.head_code END AS head_code,
            COALESCE(p.head_status,d.head_status) AS head_status,
            CASE WHEN p.tech IS NULL THEN d.executive_code ELSE p.executive_code END AS executive_code,
            COALESCE(p.executive_status,d.executive_status) AS executive_status
     FROM md_units d LEFT JOIN md_pairs p ON p.tech=d.code
-    LEFT JOIN md_pairs parent_pair ON parent_pair.stock=d.parent_code
-    WHERE NOT EXISTS (SELECT 1 FROM md_pairs hidden WHERE hidden.stock=d.code)
+    JOIN org_routes r ON r.code=d.code AND r.target=d.code
 )
 """
 

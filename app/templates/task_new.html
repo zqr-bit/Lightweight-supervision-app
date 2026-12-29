@@ -307,12 +307,25 @@
     return card;
   }
 
+  function workerLabel(m) {
+    return m.section ? m.section + ' · ' + m.name : m.name;
+  }
   function updateCardReviewer(card, item) {
     if (pilot) {
       const select = card.querySelector('[data-field=worker]');
       const people = reviewerMap[item.owner_dept_id]?.members || [];
-      select.replaceChildren(new Option(item.owner_dept_id ? '请选择本部门在职人员' : '请先选择主办部门',''));
-      people.forEach(m => select.add(new Option(m.name,m.id)));
+      select.replaceChildren(new Option(item.owner_dept_id ? (deptName(item.owner_dept_id).includes('分公司') ? '请选择分公司在职人员（含下属部门）' : '请选择本部门在职人员') : '请先选择主办部门',''));
+      const sections = reviewerMap[item.owner_dept_id]?.sections;
+      if (sections) {
+        Object.keys(sections).forEach(label => {
+          const group = document.createElement('optgroup');
+          group.label = label;
+          people.filter(m => m.section === label).forEach(m => group.append(new Option(m.name,m.id)));
+          if (group.children.length) select.append(group);
+        });
+      } else {
+        people.forEach(m => select.add(new Option(m.name,m.id)));
+      }
       select.disabled = !people.length;
       select.value = people.some(m => m.id === item.worker) ? item.worker : '';
       item.worker = select.value;
@@ -337,6 +350,9 @@
     } else {
       hint.classList.add('is-warn');
       hint.textContent = '该部门未设置部门负责人，无法派发。';
+    }
+    if (pilot && rv?.sections) {
+      hint.textContent += ' · 在职人数 ' + Object.entries(rv.sections).map(([name,n]) => name + ' ' + n + ' 人').join('，');
     }
   }
 
@@ -654,7 +670,7 @@
             (it.resolved ? ' · 原文协办「'+DB.escapeHtml(it.unmatched.join('、'))+'」已核对，'+(helpers.length?'按所选部门知会':'本条无需知会') : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
         '</div>' +
-        '<div class="confirm-reviewer">' + (pilot ? '模拟经办 · '+DB.escapeHtml(rv.members.find(m=>m.id===it.worker).name)+'<br>负责人 · ' : '派发至：') + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
+        '<div class="confirm-reviewer">' + (pilot ? '模拟经办 · '+DB.escapeHtml(workerLabel(rv.members.find(m=>m.id===it.worker)))+'<br>负责人 · ' : '派发至：') + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
         '<button type="button" class="link-btn" data-revise="' + items.indexOf(it) + '">修改</button>' +
       '</div>';
     }).join('');

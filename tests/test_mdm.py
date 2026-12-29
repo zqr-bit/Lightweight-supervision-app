@@ -72,9 +72,13 @@ def test_pilot_isolation(client, conn, monkeypatch):
     assert not workflow.enqueue_notification(conn,task_id=None,recipient_id="liqiang",kind="test",
         content="test",link="/",dedup_key="outside",now=now_bj())
     conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
-    directory=mdm.build(*sample())
+    orgs,people=sample()
+    orgs.append(dict(orgs[0],organizationCode="100002"))
+    for person in people:
+        person["organizationCode"]="100002"
+    directory=mdm.build(orgs,people)
     result=mdm.publish(conn,directory,PILOTS)
-    assert result["staff"]==4 and result["units"]==1
+    assert result["staff"]==4 and result["units"]==2
     assert workflow.user_context(conn,"other") is None
     for uid in PILOTS:
         assert client.post("/login",data={"userid":uid},follow_redirects=False).status_code==302
@@ -100,6 +104,9 @@ def test_directory_trial(client, conn, monkeypatch):
     monkeypatch.setattr(config, "MDM_PILOTS", PILOTS)
     conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
     orgs, people = sample()
+    orgs.append(dict(orgs[0], organizationCode="100002"))
+    for person in people:
+        person["organizationCode"] = "100002"
     orgs.append(dict(orgs[0], organizationCode="100001", organizationName="协作部", personInChargeCode="04"))
     people[3]["organizationCode"] = "100001"
     mdm.publish(conn, mdm.build(orgs,people), PILOTS)
@@ -107,10 +114,10 @@ def test_directory_trial(client, conn, monkeypatch):
     page = client.get("/tasks/new")
     assert page.status_code == 200 and "试验部" in page.text
     depts, heads = trial.catalog(conn)
-    assert {m["name"] for m in heads["100000"]["members"]} == {"张伟","王芳"}
+    assert {m["name"] for m in heads["100002"]["members"]} == {"张伟","王芳"}
     assert heads["100001"]["members"] == []
     item = dict(title="试跑事项",description="核实进度",source="试跑纪要",occurred_on="2026-11-10",
-                due_on="2026-11-20",type_id=2,owner_dept_id=100000,helper_dept_ids=[100001],
+                due_on="2026-11-20",type_id=2,owner_dept_id=100002,helper_dept_ids=[100001],
                 heads=[trial.key("03"),trial.key("04")],worker=trial.key("01"))
 
     def counts():
@@ -142,7 +149,7 @@ def pair_sample(left=200, right=100):
     orgs = [dict(orgs[0],isCompany="y"),unit("200000","100000","技术",isCompany="y"),
             unit("100001","100000","党委组织部（人力资源部）",updateAt=left),
             unit("200001","200000","人力资源部",updateAt=right,personInChargeCode="04",responsibleLeaderCode="03"),
-            unit("300001","100001","人力资源部")]
+            unit("300001","100000","其他部门")]
     for p in people:
         p["organizationCode"]="100001" if p["employeeCode"] in ("01","03") else "200001"
     return orgs,people
@@ -175,7 +182,7 @@ def test_weekly_pair_changes(conn,client,monkeypatch):
         return board.scope(conn,workflow.user_context(conn,"wangfang"))
     assert access()["ids"]==[200001]
     d,r=trial.catalog(conn)
-    assert {x["dept_id"] for x in d}=={200001,300001}
+    assert {x["dept_id"] for x in d}=={200001}
     assert {s["name"] for s in r["200001"]["members"]}=={"张伟","王芳","示例"}
     orgs[3]["updateAt"]=300
     people[0]["organizationCode"]="300001"
@@ -200,3 +207,94 @@ def test_inactive_and_ambiguous_pairs():
     assert not mdm.build(orgs,people)[0].pairs
     orgs[-1]["existenceStatus"]="4"
     assert len(mdm.build(orgs,people)[0].pairs)==1
+
+
+def test_branch_as_department(conn,monkeypatch):
+    from app import board,trial
+    from app.management import DIRECTORY
+    orgs,people=pair_sample()
+    for unit in orgs[2:4]:
+        unit["organizationName"]="北区分公司"
+    orgs[4].update(organizationCode="11",parentOrganizationCode="100001",organizationName="北区分综合部",personInChargeCode="02")
+    orgs.append(dict(orgs[4],organizationCode="12",parentOrganizationCode="11",organizationName="管理组"))
+    orgs.append(dict(orgs[4],organizationCode="13",parentOrganizationCode="200001",organizationName="运营部"))
+    orgs.append(dict(orgs[4],organizationCode="14",parentOrganizationCode="200000",organizationName="西区分公司筹备组"))
+    orgs.append(dict(orgs[4],organizationCode="15",parentOrganizationCode="14",organizationName="西区分综合部"))
+    orgs.append(dict(orgs[4],organizationCode="16",parentOrganizationCode="12",organizationName="独立单位",isCompany="y"))
+    orgs.append(dict(orgs[4],organizationCode="17",parentOrganizationCode="16",organizationName="独立单位综合部",personInChargeCode="03"))
+    people[0]["organizationCode"]="12"
+    people[1]["organizationCode"]="13"
+    orgs[5]["personInChargeCode"]="03"
+    for u in orgs[7:]:
+        u["personInChargeCode"]="03"
+    for i in (11,12):
+        workflow.create_task(conn,"zhangwei",dict(title="历史",source="例会",type_id=2,
+             occurred_on="2026-11-10",due_on="2026-11-20",owner_dept_id=i),notify=False)
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
+    directory=mdm.build(orgs,people)
+    assert mdm.profile(directory,"zhangwei")["department"]=="北区分公司"
+    mdm.publish(conn,directory,PILOTS)
+    depts,heads=trial.catalog(conn)
+    assert {d["dept_id"] for d in depts}=={200001}
+    assert heads["200001"]["name"]=="李强"
+    assert {m["name"] for m in heads["200001"]["members"]}=={"张伟","王芳","示例"}
+    u=workflow.user_context(conn,"wangfang")
+    assert u["directory"]["department"]=="北区分公司" and board.scope(conn,u) is None
+    assert conn.execute(DIRECTORY+"SELECT target FROM org_routes WHERE code='15'").fetchone()["target"]=="14"
+    report=workflow.compute_stats(conn,"2026-12-01",restrict_dept_ids=[200001],matrix=True)
+    assert [(d["name"],d["tasks"]) for d in report["by_dept"]]==[("北区分公司",2)]
+    assert not workflow.compute_stats(conn,"2026-12-01",restrict_dept_ids=[11])["by_dept"]
+    item=dict(title="分公司验证",source="周会",type_id=2,occurred_on="2026-11-10",due_on="2026-11-20",
+              owner_dept_id=200001,worker=trial.key("02"),heads=[trial.key("03")])
+    assert trial.run(conn,[item])["results"][0]["stage"]=="closed"
+    people[1]["organizationCode"]="15"
+    mdm.publish(conn,mdm.build(orgs,people),PILOTS)
+    with pytest.raises(workflow.AppError):
+        trial.run(conn,[item])
+    assert workflow.user_context(conn,"wangfang")["directory"]["department"]=="西区分公司筹备组"
+
+
+def test_project_boundaries(conn, monkeypatch):
+    from app import board,trial
+    from app.management import DIRECTORY
+    orgs,people=pair_sample()
+    for code,parent,name,kind in [
+            ("600300","200000","示例供应链有限公司","y"),
+            ("88","600300","供应链运营部","n"),
+            ("89","600300","光伏项目公司","n"),
+            ("90","89","工程部","n"),
+            ("91","100001","项目法人","y"),
+            ("92","91","分公司","n"),
+            ("93","200000","电力有限公司","n")]:
+        orgs.append(dict(orgs[0],organizationCode=code,parentOrganizationCode=parent,
+                         organizationName=name,isCompany=kind,personInChargeCode="03"))
+        people.append(dict(people[0],employeeCode=code,enterpriseWechatAccount="test"+code,fullName=name+"成员",organizationCode=code))
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
+    mdm.publish(conn,mdm.build(orgs,people),PILOTS)
+    depts,heads=trial.catalog(conn)
+    assert {d["dept_id"] for d in depts}=={200001,600300}
+    assert len(heads["600300"]["members"])==2
+    assert len(heads["200001"]["members"])==3
+    assert conn.execute(DIRECTORY+"SELECT count(*) AS n FROM org_staff").fetchone()["n"]==6
+    assert conn.execute("SELECT count(*) AS n FROM md_staff").fetchone()["n"]==11
+    assert board.scope(conn,workflow.user_context(conn,"wangfang")) is None
+
+def test_finance_sections_and_excluded_units(conn, monkeypatch):
+    from app import trial
+    orgs,people=pair_sample()
+    for code,parent in [("200005","200000"),("200067","200005"),("200074","200000"),("200077","200000")]:
+        orgs.append(dict(orgs[2],organizationCode=code,parentOrganizationCode=parent,
+                         organizationName="测试"+code,personInChargeCode="03"))
+        people.append(dict(people[0],employeeCode=code,enterpriseWechatAccount="test"+code,
+                           fullName="成员"+code,organizationCode=code))
+    people[2]["organizationCode"]="200005"
+    monkeypatch.setattr(config,"MDM_PILOTS",PILOTS)
+    conn.execute("UPDATE users SET active=0 WHERE userid NOT IN ('zhangwei','wangfang')")
+    mdm.publish(conn,mdm.build(orgs,people),PILOTS)
+    depts,heads=trial.catalog(conn)
+    assert {d["dept_id"] for d in depts}=={200001,200005}
+    assert heads["200005"]["sections"]=={"本部":2,"财务共享中心":1}
+    assert {m["name"]:m["section"] for m in heads["200005"]["members"]}=={
+        "成员200005":"本部","成员200067":"财务共享中心"}
