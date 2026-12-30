@@ -24,7 +24,7 @@ def env(conn, monkeypatch, tmp_path):
     monkeypatch.setattr(live, "visible_ids", lambda: ids)
     live.refresh(conn, force=True)
     sent=[]
-    monkeypatch.setattr(wecom, "send_text", lambda uid, msg: sent.append((uid,msg)))
+    monkeypatch.setattr(wecom, "send_text", lambda uid, msg, *, deduplicate: sent.append((uid,msg)) if deduplicate else None)
     return ids,sent
 
 
@@ -66,7 +66,7 @@ def test_real_route_isolated(conn, client, env):
 
 def test_visibility_retry(conn, env, monkeypatch):
     ids,sent=env
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise wecom.WecomError("offline")
     monkeypatch.setattr(wecom,"send_text",fail)
     rid=begin(conn)

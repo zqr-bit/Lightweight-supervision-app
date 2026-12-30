@@ -33,7 +33,7 @@ def deny(message):
 def validate(conn, run):
     names = roster()
     ids = [run[k] for k in KEYS]
-    if not config.MDM_LIVE or len(set(ids)) != 3 or not all(map(config.pilot_allowed, ids)):
+    if not config.MDM_LIVE or not all(ids) or len(set(ids)) != 3 or not all(map(config.pilot_allowed, ids)):
         deny("请核对三人企微账号和正式名册模式")
     rows = conn.execute(DIRECTORY + """
         SELECT s.*,d.name AS dept,d.head_code,d.head_status FROM org_staff s
@@ -135,7 +135,7 @@ def action(conn, rid, uid, verb):
             deny("无此联调操作权限或消息尚未送达接口")
         try:
             validate(conn, run)
-        except (wf.AppError, wecom.WecomError):
+        except (wf.AppError, wecom.WecomError, KeyError, TypeError, ValueError):
             close(conn, run, "identity_block")
         else:
             if run["expires"] <= to_iso(now_bj()):
@@ -175,8 +175,8 @@ def deliver(conn, rid=None):
             prompt = "请指定经办人" if key == "lead" else "请填报进度"
             text = (f"{TITLE}\n{run['id']} · 数字科技部 · {prompt}\n"
                     f"截止 {run['due_on']}\n{config.BASE_URL}/pilot/{run['id']}")
-            wecom.send_text(run[key], text)
-        except wf.AppError:
+            wecom.send_text(run[key], text, deduplicate=True)
+        except (wf.AppError, KeyError, TypeError, ValueError):
             close(conn, run, "identity_block")
         except wecom.WecomError:
             if run["attempts"] >= 2:
@@ -206,7 +206,7 @@ def manage(conn, admin, stop=False):
             close(conn, run, "admin_stop")
         row = conn.execute("""SELECT id,started_at,expires,dispatched,lead_sent,assigned,worker_sent,
             attempts,retry_at,closed_at,reason,before_json,after_json FROM pilot_runs
-            ORDER BY started_at DESC LIMIT 1""").fetchone()
+            ORDER BY (closed_at IS NULL) DESC, started_at DESC, closed_at DESC LIMIT 1""").fetchone()
         return dict(row) if row else {}
 
 

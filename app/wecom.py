@@ -263,7 +263,7 @@ def _apply_org(conn,org,now):
 # 应用消息
 # ---------------------------------------------------------------------------
 
-def send_text(userid: str, content: str) -> None:
+def send_text(userid: str, content: str, *, deduplicate: bool = False) -> None:
     """发送文本应用消息（/cgi-bin/message/send）。失败抛 WecomError，由调用方记录并重试。"""
     if not config.pilot_allowed(userid):
         raise WecomError("接收人不在试用名单中")
@@ -282,6 +282,7 @@ def send_text(userid: str, content: str) -> None:
             "agentid": agent_id,
             "text": {"content": content},
             "duplicate_check_interval": 1800,
+            **({"enable_duplicate_check": 1} if deduplicate else {}),
         },
     )
     invalid = str(data.get("invaliduser") or "")
