@@ -874,7 +874,17 @@ def api_minutes_extract(request: Request, conn=Depends(get_conn), payload: dict 
     note = "对照原文人工核对。可直接修改、补录或取消勾选，确认后仅派发所选事项。"
     if not candidates:
         note = "未识别到明确的待办事项，请手工录入。"
-    return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note, "source_text": text}
+    ai = "off"
+    if payload.get("assist") is True and candidates:
+        from .minutes_ai import enrich
+        ai = enrich(candidates)
+        if ai == "done":
+            note = "本地模型已辅助拟题并核对责任单位和日期，派发前请核对原文。"
+        elif ai == "skip":
+            note = "纪要较长，已按规则提取，请对照原文核对。"
+        elif ai == "fallback":
+            note = "本地模型暂不可用，已按规则提取，请核对原文。"
+    return {"file_id": f["id"], "name": f["name"], "candidates": candidates, "note": note, "source_text": text, "ai": ai}
 
 
 @app.post("/api/v1/drafts/{key}")

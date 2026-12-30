@@ -1,0 +1,9 @@
+[Unit]
+Description=Local minutes extraction socket
+[Socket]
+ListenStream=/run/duban-minutes.sock
+SocketUser=duban_user
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

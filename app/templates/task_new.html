@@ -32,6 +32,7 @@
     </div>
     <p class="upload-hint">支持 PDF、DOCX、TXT 和 MD，单个文件不超过 {{ max_mb }} MB。原文件将作为事项依据保留。</p>
     <div class="inline-info" id="extractStatus" hidden></div>
+    <button type="button" id="useRules" class="btn btn-outline" hidden>先用规则结果</button>
     <div class="inline-error" id="extractError" hidden role="alert"></div>
     <div class="upload-alt">
       <button type="button" class="btn btn-outline" id="skipUploadBtn">直接手工建单</button>
@@ -511,7 +512,7 @@
     card.querySelector('[data-role=status]').textContent = !it.original ? '手工填写' : edited.length ? '已修改 ' + edited.length + ' 个字段' : '可直接修改以下内容';
     card.querySelector('[data-act=restore]').hidden = !edited.length;
     const hints = card.querySelector('[data-role=hints]');
-    hints.textContent = unmapped.concat(messages).join(' · ');
+    hints.textContent = unmapped.concat((it.reviewHints || []).filter(h=>h.startsWith('模型提示 ')),messages).join(' · ');
     hints.hidden = !hints.textContent;
     card.querySelectorAll('[data-field]').forEach(input => {
       const key = input.dataset.field;
@@ -808,7 +809,28 @@
       sourceFileId = up.file_id;
       sourceFileNameSync = up.name || '';
       showStatus('正在提取待办事项…');
-      var res = await DB.api('POST', '/api/v1/minutes/extract', { file_id: up.file_id });
+      const extract = () => DB.api('POST', '/api/v1/minutes/extract', { file_id: up.file_id, assist:true });
+      var res = await extract();
+      if (res.ai === 'pending') {
+        const btn = el('useRules');
+        let skip = false;
+        btn.hidden = false;
+        btn.onclick = () => { skip = true; };
+        const start = Date.now();
+        try {
+          while (!skip && res.ai === 'pending' && Date.now()-start < 160000) {
+            showStatus('已提取 ' + res.candidates.length + ' 项，本地模型正在核对… ' + Math.floor((Date.now()-start)/1000) + ' 秒');
+            await new Promise(resolve=>setTimeout(resolve,4000));
+            if (!skip) res = await extract();
+          }
+        } catch (_) {
+          // Keep the last valid rule candidates even if polling fails.
+        } finally {
+          btn.hidden = true;
+          btn.onclick = null;
+        }
+        if (res.ai === 'pending') res.note = '已使用规则结果，请对照原文核对。';
+      }
       showStatus('');
       setBusy(false);
       renderCandidates(res);

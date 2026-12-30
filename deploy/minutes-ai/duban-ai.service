@@ -1,0 +1,26 @@
+[Unit]
+Description=Isolated CPU minutes extraction
+Requires=duban-ai.socket
+After=duban-ai.socket
+[Service]
+WorkingDirectory=/data/duban-infer
+DynamicUser=yes
+Environment=LD_LIBRARY_PATH=/data/duban-infer/llama-b13810
+Environment=OMP_NUM_THREADS=2
+ExecStart=/usr/bin/python3 -IB worker.py
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=yes
+PrivateDevices=yes
+CPUQuota=200%
+CPUWeight=10
+Nice=12
+IOWeight=10
+MemoryMax=3G
+MemoryHigh=2800M
+MemorySwapMax=0
+TasksMax=64
+LimitCORE=0
+TimeoutStopSec=8
