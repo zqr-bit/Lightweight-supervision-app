@@ -22,6 +22,13 @@ class ExtractError(Exception):
 
 
 # 部门常用简称 → 标准部门名（用于匹配纪要口语化表述）
+COMPUTE_COMPANY = "金开新能智算科技（上海）有限公司"
+COMPUTE_UNITS = ("金开智算工程管理部", "金开智算投资发展部", "金开智算客户市场部", "金开智算生产运维部")
+CONFIRMED_UNITS = {
+    "供应链子公司": "上海金开新能供应链管理有限公司",
+    "火电工作组": "贵州毕节超超临界高效火电专项工作组",
+    "智算子公司": COMPUTE_COMPANY,
+}
 DEPT_ALIASES = {
     "战略经营部": ["战略经营部", "战略部"],
     "工程管理部": ["工程管理部", "工程部"],
@@ -212,6 +219,7 @@ def _load_dept_lookup(conn) -> tuple[list[tuple[str, int, str]], dict[int, dict]
     for r in rows:
         by_id[r["dept_id"]] = dict(r)
         aliases = set(DEPT_ALIASES.get(r["name"], [r["name"]])) | {r["name"]}
+        aliases.update(short for short, full in CONFIRMED_UNITS.items() if full == r["name"])
         for alias in aliases:
             lookup.append((alias, r["dept_id"], r["name"]))
     lookup.sort(key=lambda x: -len(x[0]))
@@ -236,6 +244,8 @@ def _match_dept_name(name: str, lookup: list[tuple[str, int, str]]) -> int | Non
     name = (name or "").strip()
     if not name:
         return None
+    if name in CONFIRMED_UNITS or name == "数智化工作组":
+        return _helper_id(name, lookup)
     for alias, dept_id, std in lookup:
         if name == alias or name == std or name.endswith(alias):
             return dept_id
@@ -291,6 +301,7 @@ def parse_responsible_units(text: str, lookup=()) -> tuple[str | None, list[str]
     """Normalize spacing only for recognition. Keep source text and offsets unchanged."""
     text = re.sub(r"[^\S\n]+", "", text)
     owner_name: str | None = None
+    text = text.replace(COMPUTE_COMPANY, "智算子公司").replace(COMPUTE_COMPANY.replace("（上海）", "(上海)"), "智算子公司")
     host = _OWNER_HOST_RE.search(text)
     if host:
         owner_name = _clean_unit_name(host.group(1))
@@ -310,6 +321,8 @@ def parse_responsible_units(text: str, lookup=()) -> tuple[str | None, list[str]
 def _helper_id(name,lookup):
     # Ambiguous aliases must be reviewed instead of silently taking the first department.
     ids = {did for alias,did,_ in lookup if re.sub(r"\s+", "", alias) == name}
+    if name in CONFIRMED_UNITS and any(did in ids and std != CONFIRMED_UNITS[name] for _, did, std in lookup):
+        return None
     return next(iter(ids)) if len(ids)==1 else None
 
 
@@ -626,7 +639,13 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
         helper_names = [dept_by_id[h]["name"] for h in helper_ids]
         due_on = deadline.isoformat() if deadline else None
         review = []
-        if not owner_id:
+        options = []
+        if not owner_id and owner_name == "智算子公司":
+            options = [did for did, dept in dept_by_id.items() if dept["name"] in COMPUTE_UNITS]
+            review.append(f"主办待匹配（{COMPUTE_COMPANY}）请按事项选择承办部门")
+        elif not owner_id and owner_name == "数智化工作组":
+            review.append("主办待匹配（数智化工作组）日常事务由党委办公室（综合办公室）负责，请核实本项承办部门")
+        elif not owner_id:
             review.append("主办待匹配" + ("（" + owner_name + "）" if owner_name else ""))
         unmatched = analysis["unmatched_helpers"]
         for name in unmatched:
@@ -652,6 +671,8 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
             "suggested_due_on": due_on,
             "owner_dept_id": owner_id,
             "source_owner": owner_name,
+            "owner_unit": CONFIRMED_UNITS.get(owner_name, owner_name),
+            "owner_options": options,
             "review_hints": review, **analysis,
             "owner_dept_name": dept_by_id[owner_id]["name"] if owner_id else None,
             "helper_dept_ids": helper_ids,

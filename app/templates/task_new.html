@@ -233,6 +233,7 @@
       hadHelperText: !!(c.helper_explicit || c.helper_dept_ids?.length),
       checkedText: c.description || '', helperParser: helperParserVersion, hasUnknown: !!c.unmatched_helpers?.length,
       sourceLine: c.source_line,
+      ownerOptions: c.owner_options || [],
       reviewHints: c.review_hints || [],
       unmatched: c.unmatched_helpers || [], resolved:false,
       confidence: c.confidence || '',
@@ -309,7 +310,18 @@
     card.querySelector('[data-field="source"]').value = item.source || '';
     card.querySelector('[data-field="occurred_on"]').value = item.occurred_on || '';
     card.querySelector('[data-field="due_on"]').value = item.due_on || '';
-    card.querySelector('[data-field="owner_dept_id"]').value = item.owner_dept_id ? String(item.owner_dept_id) : '';
+    const ownerSelect = card.querySelector('[data-field="owner_dept_id"]');
+    if (item.ownerOptions?.length) {
+      const units = document.createElement('optgroup');
+      units.label = '金开新能智算科技（上海）有限公司';
+      const other = document.createElement('optgroup');
+      other.label = '其他部门';
+      Array.from(ownerSelect.options).slice(1).forEach(opt => {
+        (item.ownerOptions.includes(Number(opt.value)) ? units : other).append(opt);
+      });
+      ownerSelect.append(units, other);
+    }
+    ownerSelect.value = item.owner_dept_id ? String(item.owner_dept_id) : '';
     card.querySelector('[data-field="description"]').value = item.description || '';
     Array.prototype.forEach.call(card.querySelectorAll('[data-helper]'), function (cb) {
       var hid = Number(cb.getAttribute('data-helper'));
