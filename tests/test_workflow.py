@@ -531,7 +531,7 @@ def test_task_type_reminder_validation(conn):
         {"period": "daily"},
         {"period": "weekly", "weekday": 8},
         {"period": "weekly", "weekday": 1, "time": "25:00"},
-        {"period": "monthly", "day": 31},
+        {"period": "monthly", "day": 32},
         {"period": "interval", "every_days": 0},
         {"period": "weekly", "weekday": 1, "lead_days": 61},
     ):

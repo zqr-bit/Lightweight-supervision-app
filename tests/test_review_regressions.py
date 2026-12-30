@@ -115,10 +115,12 @@ def test_annual_rename_inbox_and_queue(conn):
     assert "submit_close" in jan["related"][0]["allowed_actions"]
     assert jobs.generate_reminders(conn,dt(2027,1,5,10))["planned"] == 0
     assert wf.home_data(conn,who,today=date(2027,2,1))["todo"][0]["id"] == tid
-    for day in (5,8):
-        assert jobs.generate_reminders(conn,dt(2027,2,day,10))["planned"] == 2
+    assert jobs.generate_reminders(conn,dt(2027,2,5,10))["planned"] == 2
+    assert jobs.generate_reminders(conn,dt(2027,2,8,10))["planned"] == 0
     result = jobs.dispatch_pending(conn,dt(2027,2,8,11))
-    assert result["sent"] == 2 and result["cancelled"] == 2
+    assert result["sent"] == 2 and result["cancelled"] == 0
+    assert jobs.generate_reminders(conn,dt(2027,2,11,10))["planned"] == 0
+    assert jobs.generate_reminders(conn,dt(2027,2,11,11))["planned"] == 2
     candidate = minutes.extract_text_candidates(conn,"会议.txt","工程管理部主办。推进设备治理年度专项，2028年2月底前提交报告。")[0]
     assert candidate["type_id"] == 3 and candidate["type_name"] == "年度重点任务"
 

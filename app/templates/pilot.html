@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}消息联调{% endblock %}
+{% block content %}
+<section class="card" style="max-width:760px;margin:1rem auto;padding:clamp(16px,4vw,36px)">
+  <p class="muted">三人联调 · 不纳入正式台账及考核</p>
+  <h2>{{ p.title }}</h2>
+  <p>{{ p.id }}</p>
+  <p>主办部门　数字科技部 · {{ p.names.lead }}（负责人）</p>
+  <p>截止日期　{{ p.due }} · 仅到期提醒 · 无协办</p>
+  <form method="post">
+    {% if p.role == 'lead' %}
+      <label>指定经办人 <select class="select" disabled><option>{{ p.names.worker }}</option></select></label>
+    {% elif p.role == 'worker' %}
+      <h3>填报进度</h3>
+      <p>经办人　{{ p.names.worker }} · 仅验证消息与填报入口，无需实际提交。</p>
+      <textarea class="input" rows="3" placeholder="可试填，内容不会保存" style="width:100%"></textarea>
+    {% endif %}
+    {% if p.ready %}
+      <p><button class="btn btn-primary" type="submit" name="verb" value="{{ p.role }}">{{ {'creator':'确认派发 1 条','lead':'确认收到并指派','worker':'确认收到并结束联调'}[p.role] }}</button></p>
+    {% else %}
+      <p>消息发送中，请稍后刷新页面。</p>
+    {% endif %}
+    <a href="/" class="btn btn-outline">返回待办</a>
+    <button class="btn btn-outline" type="submit" name="verb" value="cancel">取消联调</button>
+  </form>
+  <p class="muted">联调权限最晚于 {{ p.expires[:16]|replace('T',' ') }} 自动收回。</p>
+</section>
+{% endblock %}

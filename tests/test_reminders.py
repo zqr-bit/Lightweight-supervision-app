@@ -277,13 +277,14 @@ def test_annual_monthly_followup_and_confirmation(conn):
     def tick(m,d):
         return jobs.generate_reminders(conn,dt(2027,m,d,9))["planned"]
     assert tick(1,4)==0 and tick(1,5)==2 and tick(1,6)==0
-    assert tick(1,8)==2 and tick(1,9)==0
+    assert jobs.dispatch_pending(conn,dt(2027,1,6,9))["sent"]==2
+    assert tick(1,8)==0 and tick(1,9)==2
     workflow.apply_action(conn,tid,"wangfang",action="report",note="进度",version=2,now=dt(2027,1,10,10),notify=False)
     assert tick(1,11)==1
     assert _notes(conn,tid)[-1]["recipient_id"]=="liqiang"
     workflow.apply_action(conn,tid,"liqiang",action="confirm_progress",version=3,now=dt(2027,1,11,11),notify=False)
     assert tick(1,12)==0
-    assert all(n["status"]=="cancelled" for n in _notes(conn,tid))
+    assert [n["status"] for n in _notes(conn,tid)]==["sent","sent","cancelled","cancelled","cancelled"]
     assert tick(2,5)==2
     workflow.apply_action(conn,tid,"wangfang",action="report",note="已提交",version=4,now=dt(2027,2,6,10),notify=False)
     workflow.apply_action(conn,tid,"liqiang",action="confirm_progress",version=5,now=dt(2027,2,7,11),notify=False)

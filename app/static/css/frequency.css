@@ -1,0 +1,34 @@
+.frequency-editor,.frequency-info {
+  min-width:0; background:#f2f8fa; border:1px solid #dcecf0; border-radius:10px;
+  line-height:1.55; font-size:14px; color:var(--ink); padding:0 14px 11px;
+  overflow-wrap:anywhere;
+}
+.frequency-info {margin:16px 0 0;padding-top:11px}
+.frequency-box summary {
+  display:flex; gap:6px 13px; align-items:baseline; padding:11px 0 5px;
+  list-style:none; cursor:pointer; color:var(--ink);
+}
+.frequency-box summary::-webkit-details-marker{display:none}
+.frequency-box summary b {flex:none}
+.frequency-label {font-weight:500}
+.frequency-toggle {color:var(--accent-deep);margin-left:auto;white-space:nowrap}
+.frequency-toggle::after {content:"调整 ⌄"}
+.frequency-box[open] .frequency-toggle::after {content:"收起 ⌃"}
+.frequency-form {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(146px,100%),1fr));gap:12px;padding:8px 0 12px}
+.frequency-form .select,.frequency-form .input {width:100%;min-width:0;max-width:100%;background-color:white}
+.frequency-next,.frequency-confirm {color:var(--accent-deep);font-size:13px;font-weight:600}
+.frequency-confirm {margin-top:6px;line-height:1.6}
+.frequency-hint,.frequency-alerts {font-size:13px;color:var(--muted)}
+.frequency-editor:not([data-error=""]) .frequency-next {color:var(--warn)}
+#frequencyEdit .frequency-editor {margin:10px 0}
+#frequencyEdit .frequency-form {grid-template-columns:minmax(0,1fr)}
+#frequencyEdit .frequency-toggle {display:none}
+#frequencyEdit .frequency-box summary {cursor:default}
+#frequencyEdit .frequency-box summary b {display:none}
+#frequencyEdit .frequency-label {font-weight:600}
+@media(max-width:650px){
+  .frequency-box summary {flex-wrap:wrap}
+  .frequency-label {order:3;flex-basis:100%}
+  .frequency-form {grid-template-columns:minmax(0,1fr)}
+  .frequency-form .select,.frequency-form .input {font-size:16px}
+}

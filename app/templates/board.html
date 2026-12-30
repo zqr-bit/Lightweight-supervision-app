@@ -45,24 +45,24 @@
    <div><b>到期闭环率</b><small>如期闭环率 {{ pct(t.on_time_rate) }}</small></div>
  </div>
  <div class="bd-numbers">
-   <div>累计事项<strong>{{ t.tasks }}</strong><small>未到期 {{ metric('not_due',t.not_due) }}</small></div>
+   <div>累计事项<strong>{{ t.tasks }}</strong><small>办理中 {{ metric('in_progress',t.in_progress) }}</small></div>
    <div>已到期<strong>{{ metric('due',t.expired) }}</strong><small>占比 {{ pct(100*t.expired/t.tasks if t.tasks else none) }}</small></div>
-   <div>已闭环<strong>{{ metric('closed',t.closed) }}</strong><small>如期闭环 {{ metric('on_time',t.on_time) }}</small></div>
+   <div>已销号<strong>{{ metric('closed_all',t.closed_all) }}</strong><small>其中到期闭环 {{ metric('closed',t.closed) }}</small></div>
    <div>到期未闭环<strong class="{{ 'bd-warn' if t.expired>t.closed }}">{{ t.expired-t.closed }}</strong><small>已逾期 {{ metric('overdue_open',t.overdue_open) }}</small></div>
  </div>
 </section>
 {% if t.tasks %}
 <div class="bd-grid">
 <section class="bd-panel">
- <header><h2>部门明细</h2><select id="orderBy" aria-label="部门排序"><option value="due">按到期数</option><option value="open">未闭环优先</option><option value="rate">闭环率从低到高</option></select></header>
- <div class="bd-line bd-head"><span>主办部门</span><span>闭环率</span><span>闭环 / 到期</span><span>如期闭环率</span><span>未闭环</span></div>
+ <header><h2>部门明细</h2><select id="orderBy" aria-label="部门排序"><option value="due">按到期数</option><option value="open">到期未闭环优先</option><option value="rate">闭环率从低到高</option></select></header>
+ <div class="bd-line bd-head"><span>主办部门</span><span>闭环率</span><span>闭环 / 到期</span><span>如期闭环率</span><span>到期未闭环</span></div>
  <div id="deptRows">
  {% for d in departments %}
  <details data-due="{{ loop.index }}" data-open="{{ d.closed-d.expired }}" data-rate="{{ d.close_rate if d.expired else 101 }}">
   <summary class="bd-line">
     <b>{{ d.name }}</b><span class="bd-progress"><i style="--rate:{{ d.close_rate or 0 }}%"></i>{{ pct(d.close_rate) }}</span>
     <span><em>闭环 / 到期 </em>{{ d.closed }} / {{ d.expired }}</span><span><em>如期 </em>{{ pct(d.on_time_rate) }}</span>
-    <span class="{{ 'bd-warn' if d.expired>d.closed }}"><em>未闭环 </em>{{ d.expired-d.closed }}</span>
+    <span class="{{ 'bd-warn' if d.expired>d.closed }}"><em>到期未闭环 </em>{{ d.expired-d.closed }}</span>
   </summary>
   <div class="bd-more">{{ breakdown(d,d.dept_id,selected_type) }}
     <h3>部门分类闭环率</h3>
@@ -85,10 +85,10 @@
 </section>
 </div>
 {% else %}
-<section class="bd-panel bd-empty"><h2>暂无正式事项</h2><p>当前范围没有正式督办事项，试跑数据不计入看板。</p>
+<section class="bd-panel bd-empty"><h2>暂无正式事项</h2><p>当前范围没有正式事项，试跑数据不计入看板。</p>
 {% if selected or selected_type or period=='year' %}<a href="/board?period=all">查看历年累计</a>{% endif %}</section>
 {% endif %}
-<details class="bd-note"><summary>统计口径</summary>按产生日期和主办部门统计，协办不重复计算，排除作废和试跑事项。闭环率和如期闭环率均以已到期事项为分母，没有到期事项时显示“—”。到期未闭环包含今天到期但尚未销号的事项。</details>
+<details class="bd-note"><summary>统计口径</summary>按产生日期和主办部门统计，协办不重复计算，排除作废和试跑事项。已销号包含提前销号。闭环率和如期闭环率均以已到期事项为分母，没有到期事项时显示“—”。到期未闭环包含今天到期但尚未销号的事项。</details>
 </div>
 {% endblock %}
 {% block scripts %}

@@ -6,6 +6,12 @@
 {%- endmacro %}
 
 {% block content %}
+{% if pilot %}
+<section class="card" style="padding:16px;margin-bottom:16px">
+  <strong>{{ pilot.title }}</strong>
+  <a class="btn btn-primary btn-sm" href="/pilot/{{ pilot.id }}">{{ {'creator':'新建并派发','lead':'指定经办人','worker':'填报进度'}[pilot.role] }}</a>
+</section>
+{% endif %}
 <form class="filter-bar" method="get" action="/" id="homeFilterForm">
   <input type="hidden" name="tab" value="{{ tab }}">
   <label class="quick-find"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg><input type="search" aria-label="搜索当前列表" placeholder="搜索事项、部门或经办人" id="findTask"></label>
@@ -41,7 +47,7 @@
     </div>
   </details>
   {% if user.can_create %}
-  <a class="btn btn-primary btn-sm" href="/tasks/new">新建督办</a>
+  <a class="btn btn-primary btn-sm" href="/tasks/new">新建事项</a>
   {% endif %}
 
 </form>
@@ -87,7 +93,7 @@
 
           </div>
           {% if it.month_done %}
-          <span class="tag">本月已确认</span>
+          <span class="tag">{{ '本月已确认' if it.report_period|default('monthly') == 'monthly' else '本期已确认' }}</span>
           <a class="text-link" href="/tasks/{{ it.id }}/fill?mode=progress">补充进度</a>
           <a class="btn btn-outline todo-action" href="/tasks/{{ it.id }}/fill?mode=close">申请闭环</a>
           {% elif tab == 'todo' %}
@@ -117,10 +123,10 @@
             {% else %}
             当前没有待复核事项，也没有等待指定经办人的事项。
             {% endif %}
-            可<a class="text-link" href="/tasks/new">新建督办</a>。
+            可<a class="text-link" href="/tasks/new">新建事项</a>。
           </p>
           {% elif user.is_exec %}
-          <p class="empty-sub">高管账号为只读查看，可前往{% if user.board_access %}<a class="text-link" href="/board">经营看板</a>或{% endif %}<a class="text-link" href="/ledger">督办台账</a>查看。</p>
+          <p class="empty-sub">高管账号为只读查看，可前往{% if user.board_access %}<a class="text-link" href="/board">经营看板</a>或{% endif %}<a class="text-link" href="/ledger">事项台账</a>查看。</p>
           {% else %}
           <p class="empty-sub">{% if counts.related %}有 {{ counts.related }} 项经手事项正在跟进，可在“我经手的”中查看。{% else %}你经手的事项均已办结。{% endif %}</p>
           {% endif %}
@@ -129,8 +135,8 @@
           <p class="empty-sub">
             {% if user.is_admin %}
               {% if pending_assign_count %}还有 {{ pending_assign_count }} 项已派发给主办部门负责人、待其指定经办人，可<a class="text-link" href="/ledger?stage=pending_assign">查看待派发清单</a>。{% else %}当前没有等待指定经办人的事项。{% endif %}
-              可<a class="text-link" href="/tasks/new">新建督办</a>。
-            {% elif user.is_exec %}高管账号不参与具体办理，可前往{% if user.board_access %}<a class="text-link" href="/board">经营看板</a>{% else %}<a class="text-link" href="/ledger">督办台账</a>{% endif %}查看整体情况。
+              可<a class="text-link" href="/tasks/new">新建事项</a>。
+            {% elif user.is_exec %}高管账号不参与具体办理，可前往{% if user.board_access %}<a class="text-link" href="/board">经营看板</a>{% else %}<a class="text-link" href="/ledger">事项台账</a>{% endif %}查看整体情况。
             {% else %}与你相关的事项都在“待我处理”或“已办结”中。{% endif %}
           </p>
         {% else %}

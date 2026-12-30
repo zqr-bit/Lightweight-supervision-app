@@ -15,6 +15,9 @@
         <span class="due-state {{ task.deadline_class }}">{{ task.deadline_text }}</span>
       </div>
       <div class="review-facts">{{ task.owner_dept_name }} · {{ task.assignee_name or '待指定' }} · {{ task.due_on }} 截止</div>
+      {% if task.stage == 'progress_review' and task.schedule and task.schedule.report_text %}
+      <div class="review-facts">{{ task.schedule.report_text }}</div>
+      {% endif %}
       <details class="review-facts-more"><summary>事项详情与要求</summary><div class="panel-body">
         <dl class="meta-list meta-list-inline">
           <div><dt>编号</dt><dd>{{ task.code }}</dd></div>

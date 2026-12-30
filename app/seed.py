@@ -28,7 +28,7 @@ DEPARTMENTS = [
 
 # userid, name, position, active
 USERS = [
-    ("zhangwei", "张伟", "督办管理员", 1),
+    ("zhangwei", "张伟", "平台管理员", 1),
     ("liuyang", "刘洋", "经营分析岗", 1),
     ("liqiang", "李强", "部门负责人", 1),
     ("wangfang", "王芳", "工程管理岗", 1),

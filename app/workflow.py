@@ -15,8 +15,8 @@ from datetime import date, datetime, timedelta
 
 from .management import DIRECTORY
 from . import config
-from . import db, rounds
-from .timeutil import at, iso_to_date, md, now_bj, to_iso, today_bj
+from . import db, rounds, schedules
+from .timeutil import parse_iso, at, iso_to_date, md, now_bj, to_iso, today_bj
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +53,9 @@ DISPLAY_STATUS_LABELS = {
 }
 
 ACTION_LABELS = {
+    "frequency": "调整催报频率",
     "add_sign": "加签", "countersign": "会签", "sign": "签批同意",
+    "end_unavailable_sign": "终止失效签批",
     "directory_change": "通讯录调整",
     "create": "建单派发",
     "assign": "指定经办人",
@@ -82,6 +84,7 @@ NOTIFY_KIND_LABELS = {
     "final_review_todo": "待复核销号",
     "closed_notice": "销号通知",
     "rejected": "退回通知",
+    "manual_nudge": "手动催办",
     "reviewer_reassigned": "审核人改派",
     "task_amended": "事项更正",
     "task_cancelled": "事项作废",
@@ -177,7 +180,7 @@ def user_context(conn, userid: str) -> dict | None:
     is_exec_all = is_exec and (0 in exec_scopes or not exec_scopes)
     managed = sorted(set(leader_depts) | set(reviewer_depts))
     primary = mems[0] if mems else None
-    position = user["position"] or ("督办管理员" if is_admin else "经办人")
+    position = user["position"] or ("平台管理员" if is_admin else "经办人")
     # Directory attributes are informational. Never derive pilot permissions from them.
     directory = None
     if config.MDM_PILOTS is not None:
@@ -223,9 +226,30 @@ def list_active_admins(conn) -> list[str]:
     return [r["userid"] for r in rows]
 
 
+def independent(task, uid):
+    return uid not in (task["assignee_id"], task["reviewer_id"], task.get("initial_approver"))
+
+
 def final_reviewers(conn, task):
-    return [uid for uid in list_active_admins(conn)
-            if uid not in (task["assignee_id"], task["reviewer_id"])]
+    return [uid for uid in list_active_admins(conn) if independent(task,uid)]
+
+
+def handover_candidates(conn, task):
+    from . import signatures
+    blocked = {task["reviewer_id"], task["assignee_id"]}
+    blocked.update(s["userid"] for s in signatures.participants(conn,task["id"]))
+    options = []
+    for member in reviewer_candidates(conn,task["owner_dept_id"]):
+        uid = member["userid"]
+        if uid in blocked or not final_reviewers(conn,dict(task,reviewer_id=uid)):
+            continue
+        user = user_context(conn,uid)
+        if not user or (user["is_exec"] and not user["is_admin"]):
+            continue
+        if task["stage"]=="pending_assign" and not assignee_candidates(conn,task["owner_dept_id"],uid):
+            continue
+        options.append(member)
+    return options
 
 
 def dept_options(conn) -> list[dict]:
@@ -496,7 +520,7 @@ def related_clause(conn, user: dict) -> tuple[str, list]:
 
 CLOSE_REJECT_STAGES = ("dept_review", "final_review")
 # 同轮内忽略说明类动作，实质变更的轮次分界由 task_rounds 决定。
-NEUTRAL_MODE_ACTIONS = ("directory_change", "amend", "reassign_reviewer", "transfer")
+NEUTRAL_MODE_ACTIONS = ("frequency", "directory_change", "amend", "reassign_reviewer", "transfer")
 
 
 def fill_mode_for_event(last_event: dict | None) -> str:
@@ -560,6 +584,8 @@ def notification_path(conn, task: dict, recipient_id: str, kind: str,
         return review
     if task.get("sign_pending") and kind in REMIND_NOTIFY_KINDS:
         return detail
+    if stage == "final_review" and (not user or "approve_final" not in allowed_actions(conn,user,task)) and kind != "closed_notice":
+        return detail
     if kind in FILL_NOTIFY_KINDS:
         # 填写类通知只在推进中落到填写页；转交发生在审核阶段时回详情页，避免填写页再跳转
         return fill if stage == "working" else detail
@@ -567,7 +593,7 @@ def notification_path(conn, task: dict, recipient_id: str, kind: str,
         return review
     if kind == "closed_notice":
         return "/stats" if can_view_stats(user) else detail
-    if kind in REMIND_NOTIFY_KINDS or kind in ("reviewer_reassigned", "task_amended"):
+    if kind in REMIND_NOTIFY_KINDS or kind in ("reviewer_reassigned", "task_amended", "manual_nudge"):
         if stage == "working" and task.get("assignee_id") == recipient_id:
             return fill
         if stage in ("progress_review", "dept_review") and task.get("reviewer_id") == recipient_id:
@@ -683,7 +709,7 @@ def allowed_actions(conn, user: dict, task: dict) -> list[str]:
     if task["assignee_id"] == user["userid"] and stage == "working" and task.get("assignee_active",1):
         out += ["report", "submit_close"]
     if user["is_admin"]:
-        if stage == "final_review" and user["userid"] not in (task["assignee_id"],task["reviewer_id"]):
+        if stage == "final_review" and independent(task,user["userid"]):
             out += ["approve_final", "reject"]
         if task.get("assignee_id") and not task.get("assignee_active", 1):
             out.append("transfer")
@@ -695,6 +721,107 @@ def allowed_actions(conn, user: dict, task: dict) -> list[str]:
 
 def can_transfer_task(task: dict) -> bool:
     return bool(task.get("assignee_id")) and task["stage"] not in TERMINAL_STAGES and not task.get("assignee_active", 1)
+
+
+
+_NUDGE_ACTION = {"working": "report", "pending_assign": "assign",
+                 "progress_review": "confirm_progress", "dept_review": "approve_dept"}
+
+
+def nudge_target(task):
+    if task.get("sign_pending") or can_transfer_task(task) or task["stage"] not in _NUDGE_ACTION:
+        return None
+    role = "assignee" if task["stage"] == "working" else "reviewer"
+    return task.get(role + "_id") if task.get(role + "_active") else None
+
+
+def can_nudge(user, task):
+    target = nudge_target(task)
+    return bool(target and target != user["userid"] and
+                (user["is_admin"] or (user["is_creator"] and not user["is_exec"]
+                                      and task["created_by"] == user["userid"])) and
+                (config.MDM_LIVE or config.MDM_PILOTS is None))
+
+
+def nudge_unavailable(conn, task, rid):
+    if not rid or rid != nudge_target(task):
+        return "当前无法催办"
+    if task["stage"] == "pending_assign" and not assignee_candidates(conn, task["owner_dept_id"], rid):
+        return "暂无可指派人员"
+    recipient = user_context(conn, rid)
+    if not recipient or _NUDGE_ACTION[task["stage"]] not in allowed_actions(conn, recipient, task):
+        return "当前人员无法办理，请先核对人员交接"
+    return None
+
+
+def prepare_nudges(conn, items):
+    from . import jobs
+    candidates = [t for t in items if t["can_nudge"]]
+    if not candidates:
+        return
+    paused = jobs.delivery_block(conn)
+    reasons = {}
+    for task in candidates:
+        rid = nudge_target(task)
+        key = (rid, task["stage"], task["owner_dept_id"])
+        if key not in reasons:
+            reasons[key] = paused or nudge_unavailable(conn, task, rid)
+        if reasons[key]:
+            task["can_nudge"] = False
+            task["nudge_reason"] = reasons[key]
+            task["nudge_transfer"] = not paused
+
+
+def nudge_round(conn, tid):
+    # A return to the same stage starts a new turn. Deadline edits do not.
+    row = conn.execute("""SELECT MAX(id) AS eid FROM events WHERE task_id=?
+        AND (from_stage<>to_stage OR action IN ('transfer','reassign_reviewer','reject'))""",
+        (tid,)).fetchone()
+    return max(row["eid"] or 0, rounds.boundary(conn, tid))
+
+
+def nudge(conn, task_id, uid, version, now=None):
+    from . import jobs
+    from uuid import uuid4
+
+    with db.tx(conn):
+        now = now or now_bj()
+        user = user_context(conn, uid)
+        task = get_task_row_or_404(conn, task_id)
+        if not user or not can_view_task(conn, user, task):
+            raise AppError(403, "FORBIDDEN", "无权催办")
+        if type(version) is not int or version != task["version"]:
+            raise AppError(409, "STALE_TASK", "事项已更新，请刷新后重试")
+        if not can_nudge(user, task):
+            raise AppError(403, "FORBIDDEN", "当前无法催办")
+        rid = nudge_target(task)
+        block = jobs.delivery_block(conn) or nudge_unavailable(conn, task, rid)
+        if block:
+            raise AppError(409, "NUDGE_BLOCKED", block)
+        turn = nudge_round(conn, task_id)
+        prefix = f"nudge:{task_id}:{version}:"
+        previous = conn.execute("""SELECT status,sent_at FROM notifications
+            WHERE task_id=? AND recipient_id=? AND kind='manual_nudge' AND (
+              (status IN ('pending','failed') AND dedup_key LIKE ?) OR
+              (status='sent' AND sent_at>? AND dedup_key LIKE ?))
+            ORDER BY id DESC LIMIT 1""",
+            (task_id, rid, prefix+"%", to_iso(now-timedelta(minutes=5)),
+             f"nudge:{task_id}:%:{turn}:%")).fetchone()
+        if previous:
+            message = "催办正在排队或重试，请勿重复提交"
+            if previous["status"] == "sent":
+                sent = parse_iso(previous["sent_at"])
+                retry = sent + timedelta(minutes=5)
+                message = f"上次发送 {sent:%H:%M:%S}，{retry:%H:%M:%S} 后可再次催办"
+            return {"queued": False, "message": message}
+        link = notification_link(conn, task, rid, "manual_nudge")
+        content = _msg(task, f"【催办】{user['name']}提醒您及时处理。当前环节：{STAGE_LABELS[task['stage']]}。", link)
+        if not enqueue_notification(conn, task_id=task_id, recipient_id=rid, kind="manual_nudge",
+                                    content=content, link=link, dedup_key=f"{prefix}{turn}:{uuid4().hex}", now=now):
+            raise AppError(409, "NUDGE_BLOCKED", "接收账号不可用，请核对账号权限")
+        name, role = ((task["assignee_name"], "经办人") if task["stage"] == "working"
+                      else (task["reviewer_name"], "部门负责人"))
+        return {"queued": True, "message": f"已加入发送队列，提醒{name}（{role}）。"}
 
 
 def is_open_task(task: dict) -> bool:
@@ -712,7 +839,13 @@ REVIEWER_VALID = """NOT EXISTS (SELECT 1 FROM reviewer_holds rh WHERE rh.task_id
     OR EXISTS (SELECT 1 FROM roles rr WHERE rr.userid=t.reviewer_id AND rr.role='reviewer'
         AND rr.scope_dept_id=t.owner_dept_id))"""
 _TASK_SELECT = f"""
-SELECT t.*, tt.name AS type_name, tt.reminder_json AS type_reminder_json,
+SELECT t.*, tt.name AS type_name, COALESCE(ts.rule_json,tt.reminder_json) AS type_reminder_json,
+       ts.source AS schedule_source,ts.anchor_at AS schedule_start,ts.effective_at AS schedule_effective,
+       CASE WHEN t.stage IN ('final_review','closed') THEN (
+         SELECT e.actor_id FROM events e WHERE e.task_id=t.id AND e.action='approve_dept'
+           AND e.id>COALESCE((SELECT MAX(x.id) FROM events x WHERE x.task_id=t.id
+               AND x.action IN ('submit_close','reject','transfer')),0)
+         ORDER BY e.id DESC LIMIT 1) END AS initial_approver,
        d.name AS owner_dept_name, d.sort AS owner_dept_sort,
        ru.name AS reviewer_name, CASE WHEN ru.active=1 AND {REVIEWER_VALID} AND
          (t.assignee_id IS NULL OR t.reviewer_id<>t.assignee_id) THEN 1 ELSE 0 END AS reviewer_active,
@@ -720,6 +853,7 @@ SELECT t.*, tt.name AS type_name, tt.reminder_json AS type_reminder_json,
        (SELECT COUNT(*) FROM task_signers sg WHERE sg.task_id=t.id AND sg.approved=0) AS sign_pending
 FROM tasks t
 JOIN task_types tt ON tt.id = t.type_id
+LEFT JOIN task_schedules ts ON ts.task_id=t.id
 JOIN departments d ON d.dept_id = t.owner_dept_id
 JOIN users ru ON ru.userid = t.reviewer_id
 LEFT JOIN users au ON au.userid = t.assignee_id
@@ -822,11 +956,11 @@ def reminder_rule(task_or_type: dict) -> dict:
 
 def is_annual(task):
     rule = reminder_rule(task)
-    return rule.get("annual_followup") is True and rule.get("period") == "monthly"
+    return rule.get("annual_followup") is True and rule.get("period") != "deadline"
 
 
 def monthly_confirmed(conn, task, day):
-    if task["stage"] != "working" or not is_annual(task):
+    if task["stage"] != "working" or reminder_rule(task)["period"]=="deadline":
         return False
     start = rounds.boundary(conn,task["id"])
     last = conn.execute("""SELECT action,created_at FROM events WHERE task_id=? AND id>?
@@ -835,10 +969,10 @@ def monthly_confirmed(conn, task, day):
         (task["id"],start,day.isoformat())).fetchone()
     if not last or last["action"] != "confirm_progress":
         return False
-    # A late confirmation of last month's report does not satisfy this month's reporting duty.
-    report = conn.execute("""SELECT created_at,actor_id FROM events WHERE task_id=? AND id>? AND action='report'
-        AND created_at<=? ORDER BY id DESC LIMIT 1""",(task["id"],start,last["created_at"])).fetchone()
-    return bool(report and report["actor_id"]==task["assignee_id"] and report["created_at"][:7]==day.isoformat()[:7])
+    rule=reminder_rule(task)
+    report=schedules.last_report(conn,task)
+    return bool(report and report["actor_id"]==task["assignee_id"] and
+                schedules.report_label(conn,task,rule)==schedules.period(rule,day,schedules.anchor(task)))
 
 
 def deadline_info(task: dict, today: date | None = None) -> dict:
@@ -913,6 +1047,7 @@ def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user
     t.update(deadline_info(task, today))
     t["stage_label"] = STAGE_LABELS[task["stage"]]
     allowed = allowed_actions(None, user, task)
+    t["can_nudge"] = can_nudge(user, task)
     t["allowed_actions"] = allowed
     t["my_action"] = primary_action(user, task, allowed, pending_reject)
     t["last_event_action"] = last_event["action"] if last_event else None
@@ -925,9 +1060,9 @@ def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user
 
 def list_events(conn, task_id: int) -> list[dict]:
     rows = conn.execute(
-        """SELECT e.*, u.name AS actor_name, u.position AS actor_position
+        """SELECT e.*, p.period_label, u.name AS actor_name, u.position AS actor_position
            FROM events e JOIN users u ON u.userid = e.actor_id
-           WHERE e.task_id = ? ORDER BY e.id ASC""",
+           LEFT JOIN report_periods p ON p.event_id=e.id WHERE e.task_id = ? ORDER BY e.id ASC""",
         (task_id,),
     ).fetchall()
     events = []
@@ -945,6 +1080,8 @@ def list_events(conn, task_id: int) -> list[dict]:
     for r in rows:
         e = dict(r)
         e["action_label"] = ACTION_LABELS.get(e["action"], e["action"])
+        if e["period_label"]:
+            e["action_label"] += " · "+e["period_label"]
         e["files"] = files_map.get(e["id"], [])
         e["date_text"] = e["created_at"][5:16].replace("T", " ")
         events.append(e)
@@ -962,6 +1099,9 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
     mode_event = _last_meaningful_events_map(conn,[task_id]).get(task_id)
     pending_reject = pending_reject_event(mode_event, task["stage"])
     t = decorate_task(task, helpers, last_event, user, today, pending_reject)
+    prepare_nudges(conn, [t])
+    base=task_type_to_dict(conn.execute("SELECT * FROM task_types WHERE id=?",(task["type_id"],)).fetchone())["reminder_json"]
+    t["schedule"]=schedules.describe(reminder_rule(task),base,now_bj(),date.fromisoformat(task["due_on"]),task,conn)
     t["events"] = events
     t["work_change"] = rounds.current(conn,task_id)
     t["round_id"] = t["work_change"].get("event_id",0)
@@ -1005,7 +1145,7 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
         previous = {r["userid"] for r in t["signers"]}
         t["sign_options"] = [r for uid,r in signatures.candidates(conn,task,user["userid"]).items() if uid not in previous]
     t["reviewer_candidates"] = (
-        [m for m in reviewer_candidates(conn, task["owner_dept_id"]) if m["userid"] not in (task["reviewer_id"],task["assignee_id"])]
+        handover_candidates(conn, task)
         if "reassign_reviewer" in t["allowed_actions"] else []
     )
     # 更正表单可选的经办人（全部部门在职成员，前端按所选主办部门过滤）
@@ -1064,6 +1204,8 @@ def _bind_named(sql_text: str, params: list, named: dict) -> str:
 
 BUCKET_SQL = {
     "due": "t.stage != 'cancelled' AND t.due_on <= :as_of",
+    "in_progress": "t.stage!='cancelled' AND NOT (t.stage='closed' AND substr(t.closed_at,1,10)<=:as_of)",
+    "closed_all": "t.stage='closed' AND substr(t.closed_at,1,10)<=:as_of",
     "closed": "t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of",
     "on_time": ("t.due_on <= :as_of AND t.stage = 'closed' AND substr(t.closed_at, 1, 10) <= :as_of "
                 "AND substr(t.closed_at, 1, 10) <= t.due_on"),
@@ -1078,7 +1220,9 @@ BUCKET_SQL = {
 }
 BUCKET_LABELS = {
     "due": "已到期事项",
-    "closed": "已闭环（已销号）事项",
+    "in_progress": "办理中事项",
+    "closed_all": "已销号事项（含提前完成）",
+    "closed": "已到期且已销号事项",
     "on_time": "按时闭环事项",
     "overdue_open": "超期推进中事项",
     "late_closed": "超期关闭事项",
@@ -1184,6 +1328,8 @@ def list_tasks(conn, user: dict, *, mine: bool = False, stage: str | None = None
                       pending_reject_event(mode_events.get(t["id"]), t["stage"]))
         for t in tasks
     ]
+    if not past:
+        prepare_nudges(conn, items)
     if past:
         for item in items:
             item["allowed_actions"] = []
@@ -1259,7 +1405,7 @@ def enqueue_notification(conn, *, task_id: int | None, recipient_id: str, kind: 
 def _msg(task: dict, line: str, link: str) -> str:
     """统一消息模板：标题、说明、截止/部门、按动作落地的跳转链接。"""
     return (
-        f"【经营督办】{task['code']}《{task['title']}》\n"
+        f"【经营闭环】{task['code']}《{task['title']}》\n"
         f"{line}\n"
         f"截止 {task['due_on']} · 主办：{task.get('owner_dept_name', '')}\n"
         f"{link}"
@@ -1330,6 +1476,26 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
         send(task["assignee_id"], "closed_notice", "已复核通过并正式销号。")
         send(task["reviewer_id"], "closed_notice", "已复核通过并正式销号。")
     elif action == "reassign_reviewer":
+        if task["sign_pending"]:
+            return
+        if task["stage"]=="final_review":
+            # An incoming reviewer is not the person who approved this submission.
+            # Only invite eligible final reviewers who lack a notice for this round.
+            approval = conn.execute("""SELECT MAX(id) AS eid FROM events
+                WHERE task_id=? AND action='approve_dept'""",(task_id,)).fetchone()["eid"]
+            for uid in admin_ids:
+                if not approval or not task["assignee_active"]:
+                    continue
+                key = f"evt:{approval}:final_review_todo:{uid}"
+                if conn.execute("""SELECT 1 FROM notifications WHERE task_id=? AND recipient_id=?
+                        AND (dedup_key=? OR dedup_key=?) AND status IN ('sent','pending','failed')""",
+                        (task_id,uid,key,key+":handover")).fetchone():
+                    continue
+                link = notification_link(conn,task,uid,"final_review_todo")
+                enqueue_notification(conn,task_id=task_id,recipient_id=uid,kind="final_review_todo",
+                    content=_msg(task,"部门审核已完成，请复核销号。",link),link=link,
+                    dedup_key=key+":handover",now=now)
+            return
         send(task["reviewer_id"], "reviewer_reassigned", "您已被指定为该事项审核人，请按当前阶段办理。")
     elif action == "amend":
         send(task["reviewer_id"], "task_amended", "事项信息已更正，请按最新内容办理。")
@@ -1492,6 +1658,8 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
         helper_note += "。原文协办待匹配（" + "、".join(unresolved) + "），人工核对后" + (
             "知会" + department_names(helper_ids) if helper_ids else "本条无需知会")
     return {
+        "schedule":schedules.effective(reminder_rule(dict(ttype)),data.get("frequency")),
+        "schedule_source":"本事项自定义" if data.get("frequency") is not None else "派发时默认",
         "helper_note": helper_note,
         "title": title, "description": description, "source": source,
         "occurred_on": occurred_on, "due_on": due_on, "type_id": type_id,
@@ -1514,6 +1682,7 @@ def _insert_new_task(conn, actor_id: str, actor_name: str, v: dict, now: datetim
          v["reviewer"]["userid"], actor_id, to_iso(now)),
     )
     task_id = int(cur.fetchone()["id"])
+    schedules.freeze(conn,task_id,v["schedule"],v["schedule_source"],now)
     for hid in v["helper_ids"]:
         conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
     ev_note = f"建单并派发至{v['owner_name']}，审核人：{v['reviewer']['name']}"
@@ -1629,12 +1798,14 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         actor = user_context(conn,actor_id)
         if not actor:
             raise AppError(403,"FORBIDDEN","当前成员已停用")
+        if action == "end_unavailable_sign":
+            return signatures.end_unavailable(conn,task,actor,version,note,now,notify)
         if action in (*signatures.REQUESTS, "sign"):
             return signatures.act(conn,task,actor,action,version,payload,note,now,notify)
         is_signer = task_id in actor["sign_task_ids"]
         if action == "reject" and task.get("sign_pending") and not is_signer and not actor["is_admin"] and actor_id != task["reviewer_id"]:
             raise AppError(403,"FORBIDDEN","请由当前签批人处理")
-        if stage == "final_review" and action in ("approve_final","reject") and actor_id in (task["assignee_id"],task["reviewer_id"]):
+        if stage == "final_review" and action in ("approve_final","reject") and not independent(task,actor_id):
             raise AppError(403,"FORBIDDEN","复核人与经办人、部门审核人必须分开")
         # 1) 人员范围（先判身份，避免向无关人员泄露阶段信息）
         if not _actor_role_ok(actor, task, action):
@@ -1888,7 +2059,13 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         if next_worker and updates.get("reviewer_id",task["reviewer_id"]) == next_worker and (
                 "assignee_id" in updates or "reviewer_id" in updates):
             raise AppError(422,"SELF_REVIEW","经办人不能同时担任部门审核人")
-        if action in ("amend","reassign_reviewer") and signatures.participants(conn,task_id):
+        if "reviewer_id" in updates:
+            reviewer = user_context(conn,updates["reviewer_id"])
+            if not reviewer or (reviewer["is_exec"] and not reviewer["is_admin"]):
+                raise AppError(422,"INVALID_REVIEWER","新审核人没有办理权限")
+            if any(s["userid"]==updates["reviewer_id"] for s in signatures.participants(conn,task_id)):
+                raise AppError(409,"SIGN_ACTIVE","不能将本轮签批人改为审核人")
+        if action == "amend" and signatures.participants(conn,task_id):
             if helper_ids_update is not None or any(k in updates for k in ("reviewer_id","owner_dept_id","assignee_id","title","description")):
                 raise AppError(409,"SIGN_ACTIVE","签批期间请先退回或撤回签批，再调整事项或责任人")
         if action == "amend" and stage not in ("working","pending_assign") and (
@@ -1908,6 +2085,11 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         if action in ("approve_final","approve_dept","confirm_progress") and not task["assignee_active"]:
             raise AppError(409, "STAGE_CONFLICT", "经办人已离岗，请先转交并重新提报")
         if {"owner_dept_id","reviewer_id","assignee_id"} & updates.keys():
+            projected = dict(task, **updates)
+            if new_stage != "final_review":
+                projected["initial_approver"] = None
+            if not final_reviewers(conn,projected):
+                raise AppError(409,"NO_FINAL_REVIEWER","变更后没有独立复核人，请更换人选或补充管理员")
             members = assignee_candidates(conn, updates.get("owner_dept_id",task["owner_dept_id"]),
                                            updates.get("reviewer_id",task["reviewer_id"]))
             if not members and new_stage == "pending_assign":
@@ -1933,12 +2115,18 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             conn.execute("""UPDATE notifications SET status='cancelled',last_error='stage_changed',
                 dedup_key=dedup_key || ':cancelled:' || id
                 WHERE task_id=? AND kind='remind_regular' AND status IN ('pending','failed')""",(task_id,))
-        if action == "reject" and is_annual(task):
-            # A returned report starts a new round even within the same monthly reminder slot.
+        if action == "reject":
+            # Reopen just the current reporting slot, including quarterly/yearly returns.
+            rule=reminder_rule(task)
+            start=schedules.anchor(task)
+            current=schedules.period(rule,now.date(),start)
+            slot=schedules.slot(rule,start,now)
+            prefix=(f"rem:{task_id}:monthly:{current}:" if is_annual(task) else
+                    f"rem:{task_id}:regular:{slot:%Y%m%d%H%M}:" if slot else "none")
             conn.execute("""UPDATE notifications SET dedup_key=dedup_key || ':returned:' || id
                 WHERE task_id=? AND kind='remind_regular' AND status='sent'
                 AND dedup_key LIKE ? AND dedup_key NOT LIKE '%:returned:%'""",
-                (task_id, f"rem:{task_id}:monthly:{now:%Y-%m}:%"))
+                (task_id, prefix+"%"))
         if stage != new_stage:
             signatures.clear(conn,task_id)
         new_version = task["version"] + 1
@@ -1962,6 +2150,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             _replace_helpers(conn, task_id, helper_ids_update)
 
         event_id = _insert_event(conn, task_id, action, actor_id, ev_note, stage, new_stage, now)
+        schedules.record(conn,task,reminder_rule(task),event_id,action,now)
         if restart:
             rounds.record(conn,task_id,event_id,to_iso(now),task["title"],ev_note)
         if helper_ids_update is not None:
@@ -2075,12 +2264,16 @@ def sync_open_reviewers(conn, actor_id: str, *, dept_id: int | None = None,
             continue
         if resolved["userid"] == row["reviewer_id"]:
             continue
-        apply_action(
-            conn, row["id"], actor_id, action="reassign_reviewer", version=row["version"],
-            reviewer_id=resolved["userid"], now=now, notify=notify,
-        )
+        try:
+            apply_action(conn,row["id"],actor_id,action="reassign_reviewer",version=row["version"],
+                         reviewer_id=resolved["userid"],now=now,notify=notify)
+        except AppError as exc:
+            if exc.status_code not in (409,422):
+                raise
+            skipped.append({"id":row["id"],"reason":exc.code,"message":exc.message})
+            continue
         updated.append({"id": row["id"], "reviewer_id": resolved["userid"]})
-    return {"updated": updated, "updated_count": len(updated), "skipped": skipped}
+    return {"updated": updated, "updated_count": len(updated), "skipped": skipped, "skipped_count": len(skipped), "unchanged_count":len(rows)-len(updated)-len(skipped)}
 
 
 # ---------------------------------------------------------------------------
@@ -2125,7 +2318,8 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
     ]
     todo_all, related_all, closed_all = [], [], []
     for task,d in zip(tasks,decorated):
-        d["month_done"] = d["assignee_id"] == user["userid"] and monthly_confirmed(conn,task,today)
+        d["report_period"]=reminder_rule(task)["period"]
+        d["month_done"] = is_annual(task) and d["assignee_id"] == user["userid"] and monthly_confirmed(conn,task,today)
         if d["month_done"]:
             d["my_action"] = primary_action(user,task,[])
             related_all.append(d)
@@ -2430,12 +2624,15 @@ def validate_reminder(raw) -> dict:
     if not isinstance(raw, dict):
         raise AppError(422, "VALIDATION_ERROR", "提醒规则格式不正确")
     period = raw.get("period")
-    if period not in ("weekly", "monthly", "interval"):
-        raise AppError(422, "VALIDATION_ERROR", "提醒周期 period 仅支持 weekly / monthly / interval")
+    if period not in ("weekly", "monthly", "interval", "quarterly", "yearly", "deadline"):
+        raise AppError(422, "VALIDATION_ERROR", "不支持的催报频率")
     time_text = str(raw.get("time", "09:00"))
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time_text):
         raise AppError(422, "VALIDATION_ERROR", "提醒时间 time 格式应为 HH:MM")
     out = {"period": period, "time": time_text}
+    for key in ("day","weekday","month","quarter_month","every_days","lead_days","overdue_every_days"):
+        if key in raw and not re.fullmatch(r"[0-9]{1,3}",str(raw[key])):
+            raise AppError(422,"VALIDATION_ERROR","周期参数必须是整数")
     if period == "weekly":
         try:
             weekday = int(raw.get("weekday"))
@@ -2444,15 +2641,20 @@ def validate_reminder(raw) -> dict:
         if not 1 <= weekday <= 7:
             raise AppError(422, "VALIDATION_ERROR", "weekday 取值范围为 1-7（周一为 1）")
         out["weekday"] = weekday
-    elif period == "monthly":
+    elif period in ("monthly","quarterly","yearly"):
+        if period!="monthly":
+            field,limit=("month",12) if period=="yearly" else ("quarter_month",3)
+            if not re.fullmatch(r"[0-9]{1,2}",str(raw.get(field))) or not 1<=int(raw[field])<=limit:
+                raise AppError(422,"VALIDATION_ERROR","请核对催报月份")
+            out[field]=int(raw[field])
         try:
             day = int(raw.get("day"))
         except (TypeError, ValueError):
-            raise AppError(422, "VALIDATION_ERROR", "月度提醒需设置 day（1-28）")
-        if not 1 <= day <= 28:
-            raise AppError(422, "VALIDATION_ERROR", "月度提醒日期 day 取值范围为 1-28")
+            raise AppError(422, "VALIDATION_ERROR", "月度提醒需设置 day（1-31）")
+        if not 1 <= day <= 31:
+            raise AppError(422, "VALIDATION_ERROR", "月度提醒日期 day 取值范围为 1-31")
         out["day"] = day
-    else:
+    elif period=="interval":
         try:
             every = int(raw.get("every_days"))
         except (TypeError, ValueError):
@@ -2490,11 +2692,11 @@ def reminder_text(rule: dict) -> str:
     elif rule.get("period") == "interval":
         base = f"每 {rule.get('every_days', 7)} 天 {rule.get('time', '09:00')}"
     else:
-        base = "未配置"
+        base = schedules.label(rule)
     lead = int(rule.get("lead_days", 3) or 0)
     overdue_every = int(rule.get("overdue_every_days", 1) or 1)
-    if rule.get("period") == "monthly" and rule.get("annual_followup"):
-        base += " · 年度催报，确认后当月停催"
+    if rule.get("period") != "deadline" and rule.get("annual_followup"):
+        base += " · 首催成功满 3 天且仍在本期和截止日内才追催"
     return f"{base} · 提前 {lead} 天预警 · 逾期每 {overdue_every} 天提醒"
 
 
@@ -2564,6 +2766,7 @@ def update_task_type(conn, actor_id: str, type_id: int, data: dict) -> dict:
         active = row["active"]
         if "active" in data and data["active"] is not None:
             active = 1 if data["active"] else 0
+        schedules.upgrade(conn)
         conn.execute("UPDATE task_types SET name = ?, reminder_json = ?, active = ? WHERE id = ?",
                      (name, rule_json, active, type_id))
         row = conn.execute("SELECT * FROM task_types WHERE id = ?", (type_id,)).fetchone()
@@ -2758,3 +2961,57 @@ def _can_access_file(conn, user: dict, f: dict) -> bool:
         if task and can_view_task(conn, user, task):
             return True
     return False
+
+
+def schedule_preview(conn,user,data):
+    if not user["can_create"] or (data.get("task_id") and not user["is_admin"]):
+        raise AppError(403,"FORBIDDEN","没有设置催报频率权限")
+    task=None
+    try:
+        if data.get("task_id"):
+            task=get_task_row_or_404(conn,int(data["task_id"]))
+        type_id=task["type_id"] if task else int(data["type_id"])
+        day=task["due_on"] if task else data.get("due_on")
+        due=date.fromisoformat(day) if day else None
+    except (ValueError,TypeError,KeyError):
+        raise AppError(422,"VALIDATION_ERROR","请核对类型和截止日期")
+    row=conn.execute("SELECT * FROM task_types WHERE id=?",(type_id,)).fetchone()
+    if not row or (not task and not row["active"]):
+        raise AppError(422,"VALIDATION_ERROR","事项类型不可用")
+    base=validate_reminder(reminder_rule(dict(row)))
+    now=now_bj()
+    rule=schedules.effective(base,data.get("frequency"))
+    if task:
+        task=dict(task,schedule_start=to_iso(now),type_reminder_json=json.dumps(rule))
+    return schedules.describe(rule,base,now,due,task,conn)
+
+
+def change_frequency(conn,uid,tid,data,now=None):
+    with db.tx(conn):
+        now=now or now_bj()
+        user=user_context(conn,uid)
+        if not user or not user["is_admin"]:
+            raise AppError(403,"FORBIDDEN","仅管理员可更正已派发事项")
+        task=get_task_row_or_404(conn,tid)
+        if task["stage"] in TERMINAL_STAGES or type(data.get("version")) is not int or task["version"]!=data["version"]:
+            raise AppError(409,"STALE_TASK","事项已结束或发生变更，请刷新")
+        note=data.get("note")
+        if not isinstance(note,str) or not note.strip() or len(note)>1000 or "frequency" not in data:
+            raise AppError(422,"VALIDATION_ERROR","请核对频率并填写更正原因")
+        old=reminder_rule(task)
+        base=reminder_rule(dict(conn.execute("SELECT * FROM task_types WHERE id=?",(task["type_id"],)).fetchone()))
+        rule=schedules.effective(base,data["frequency"])
+        source="本事项自定义" if data["frequency"] is not None else "更正时默认"
+        if validate_reminder(old)==rule:
+            raise AppError(422,"UNCHANGED","催报规则未变化")
+        snapshot_task(conn,task,now)
+        if not task.get("schedule_start"):
+            schedules.upgrade(conn)
+        schedules.freeze(conn,tid,rule,source,now)
+        conn.execute("UPDATE tasks SET version=version+1 WHERE id=?",(tid,))
+        conn.execute("""UPDATE notifications SET status='cancelled',last_error='frequency_changed',
+            dedup_key=dedup_key || ':old:' || id WHERE task_id=? AND kind='remind_regular'
+            AND status IN ('pending','failed')""",(tid,))
+        line=f"{reminder_text(old)} → {reminder_text(rule)}（{source}，{to_iso(now)} 起生效）。原因：{note.strip()}"
+        _insert_event(conn,tid,"frequency",uid,line,task["stage"],task["stage"],now)
+        return {"version":task["version"]+1,"message":"已更新本事项催报频率"}

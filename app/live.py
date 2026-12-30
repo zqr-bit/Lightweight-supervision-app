@@ -48,6 +48,15 @@ def project(conn, ids):
             target[leaders[r["head_code"]],department_id(code)] = 1
     old = {(m["userid"],m["dept_id"]):m["is_leader"] for m in
            conn.execute("SELECT * FROM memberships").fetchall()}
+    for (uid,dept), lead in old.items():
+        if lead and not target.get((uid,dept)):
+            conn.execute("""INSERT INTO reviewer_holds(task_id)
+                SELECT id FROM tasks WHERE owner_dept_id=? AND reviewer_id=?
+                AND stage NOT IN ('closed','cancelled') ON CONFLICT DO NOTHING""",(dept,uid))
+    for (uid,dept), lead in target.items():
+        if lead and not old.get((uid,dept)):
+            conn.execute("""DELETE FROM reviewer_holds WHERE task_id IN
+                (SELECT id FROM tasks WHERE owner_dept_id=? AND reviewer_id=?)""",(dept,uid))
     for key in old.keys()-target.keys():
         conn.execute("DELETE FROM memberships WHERE userid=? AND dept_id=?",key)
     if (old == target and set(people) == {r["userid"] for r in conn.execute(

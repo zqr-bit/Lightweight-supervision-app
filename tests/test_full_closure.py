@@ -561,7 +561,8 @@ def test_notification_paths_across_stages(conn):
     tid3 = build_task(conn, "final_review")
     task3 = workflow.get_task_row_or_404(conn, tid3)
     assert path_of(workflow.notification_link(conn, task3, "zhangwei", "remind_upcoming")) == f"/tasks/{tid3}/review"
-    assert path_of(workflow.notification_link(conn, task3, "liqiang", "final_review_todo")) == f"/tasks/{tid3}/review"
+    assert path_of(workflow.notification_link(conn, task3, "liqiang", "final_review_todo")) == f"/tasks/{tid3}"
+    assert path_of(workflow.notification_link(conn, task3, "zhangwei", "final_review_todo")) == f"/tasks/{tid3}/review"
     assert path_of(workflow.notification_link(conn, task3, "wangfang", "remind_upcoming")) == f"/tasks/{tid3}"
 
     # 待指派：管理员提醒/待办回详情

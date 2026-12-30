@@ -43,7 +43,7 @@ def test_role_page_matrix(client, conn, demo_db):
     login(client, "zhangwei")
     r = client.get("/")
     assert r.status_code == 200
-    for text in ["经营督办", "我的待办", "待我处理", "我经手的", "已办结", "近期截止", "退回提醒"]:
+    for text in ["经营闭环", "我的待办", "待我处理", "我经手的", "已办结", "近期截止", "退回提醒"]:
         assert text in r.text, text
     for bad in leftovers:
         assert bad not in r.text
@@ -256,7 +256,7 @@ def test_admin_config_and_org_apis(client, conn, demo_db):
     assert r.status_code == 200
     me = r.json()
     assert me["userid"] == "zhangwei" and me["is_admin"] is True and me["dept_name"] == "战略经营部"
-    assert me["display"] == "战略经营部 / 督办管理员"
+    assert me["display"] == "战略经营部 / 平台管理员"
 
     r = client.get("/api/v1/task-types")
     assert r.status_code == 200 and len(r.json()["items"]) >= 4

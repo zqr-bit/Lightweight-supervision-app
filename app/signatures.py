@@ -6,6 +6,7 @@ REQUESTS = ("add_sign", "countersign")
 
 def candidates(conn, task, actor_id):
     blocked = {actor_id, task["assignee_id"], task["reviewer_id"], task["created_by"]}
+    blocked.add(task.get("initial_approver"))
     helpers = set(wf.get_helper_dept_ids(conn, task["id"]))
     rows = conn.execute("""SELECT m.userid, m.dept_id, d.name AS dept_name, u.name
         FROM memberships m JOIN departments d ON d.dept_id=m.dept_id
@@ -19,7 +20,7 @@ def candidates(conn, task, actor_id):
         if uid in blocked or uid in eligible or row["dept_id"] == wf.ROOT_DEPT_ID:
             continue
         member = wf.user_context(conn, uid)
-        if not member["is_exec"] and not member["is_admin"]:
+        if member and not member["is_exec"] and not member["is_admin"]:
             eligible[uid] = dict(row)
     return eligible
 
@@ -96,4 +97,47 @@ def act(conn, task, actor, action, version, payload, note, now, notify):
             message = ("签批已齐，请继续审核" if kind == "sign_complete" else text)
             wf.enqueue_notification(conn, task_id=tid, recipient_id=recipient, kind=kind,
                 content=wf._msg(task,message,link),link=link,dedup_key=f"evt:{eid}:{kind}:{recipient}",now=now)
+    return {"id":tid,"stage":stage,"version":version+1,"closed_at":None}
+
+
+def unavailable(conn, task):
+    result = []
+    for part in participants(conn,task["id"]):
+        if part["approved"]:
+            continue
+        u = wf.user_context(conn,part["userid"])
+        if not u or task["id"] not in u["sign_task_ids"] or part["dept_id"] not in u["leader_dept_ids"]:
+            result.append(part)
+    return result
+
+
+def end_unavailable(conn, task, actor, version, note, now, notify):
+    tid, stage = task["id"],task["stage"]
+    if not actor["is_admin"]:
+        raise wf.AppError(403,"FORBIDDEN","仅管理员可处理失效签批")
+    if task["version"] != version or stage not in ("dept_review","final_review"):
+        raise wf.AppError(409,"VERSION_CONFLICT","事项已更新，请刷新后核对")
+    missing = unavailable(conn,task)
+    if not missing:
+        raise wf.AppError(409,"SIGN_AVAILABLE","当前无失效签批，请刷新后核对")
+    reason = wf._clean_text(note,"处理原因",max_len=500)
+    for part in missing:
+        args = (tid,part["userid"])
+        conn.execute("DELETE FROM task_signers WHERE task_id=? AND userid=? AND approved=0",args)
+        conn.execute("""UPDATE notifications SET status='cancelled',last_error='signer_unavailable'
+            WHERE task_id=? AND recipient_id=? AND status IN ('pending','failed')
+            AND (kind='sign_todo' OR kind LIKE 'remind_%')""",args)
+    text = "终止失效签批：" + "、".join(m["name"] for m in missing) + "。" + reason
+    eid = wf._insert_event(conn,tid,"end_unavailable_sign",actor["userid"],text,stage,stage,now)
+    conn.execute("UPDATE tasks SET version=version+1 WHERE id=?",(tid,))
+    if notify and not pending(conn,tid):
+        recipients = wf.final_reviewers(conn,task) if stage=="final_review" else [task["reviewer_id"]]
+        current = wf.get_task_row_or_404(conn,tid)
+        for uid in recipients:
+            u = wf.user_context(conn,uid)
+            if u and set(wf.allowed_actions(conn,u,current)) & {"approve_dept","approve_final"}:
+                link = wf.config.BASE_URL + f"/tasks/{tid}/review"
+                wf.enqueue_notification(conn,task_id=tid,recipient_id=uid,kind="sign_complete",
+                    content=wf._msg(task,"失效签批已终止，请核对意见后继续审核。",link),link=link,
+                    dedup_key=f"evt:{eid}:sign_complete:{uid}",now=now)
     return {"id":tid,"stage":stage,"version":version+1,"closed_at":None}

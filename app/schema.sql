@@ -210,3 +210,23 @@ CREATE TABLE IF NOT EXISTS md_pairs (
     executive_code TEXT, executive_status TEXT NOT NULL,
     CHECK (stock <> tech)
 );
+
+CREATE TABLE IF NOT EXISTS task_schedules (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    rule_json TEXT NOT NULL, source TEXT NOT NULL, effective_at TEXT NOT NULL, anchor_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS report_periods (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    period_label TEXT NOT NULL
+);
+
+-- Isolated single-use WeCom verification. No foreign key to business tasks.
+CREATE TABLE IF NOT EXISTS pilot_runs (
+    id TEXT PRIMARY KEY, started_by TEXT NOT NULL, creator TEXT NOT NULL,
+    lead TEXT NOT NULL, worker TEXT NOT NULL, started_at TEXT NOT NULL,
+    expires TEXT NOT NULL, due_on TEXT NOT NULL, before_json TEXT NOT NULL,
+    dispatched TEXT, lead_sent TEXT, assigned TEXT, worker_sent TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT, closed_at TEXT,
+    reason TEXT, after_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pilot_single ON pilot_runs ((1)) WHERE closed_at IS NULL;

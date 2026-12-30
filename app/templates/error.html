@@ -7,7 +7,7 @@
   <div class="connect-copy">
     <span class="connect-label">企业微信登录</span>
     <h1>登录服务尚未开通</h1>
-    <p>企业微信登录尚未配置，请联系公司督办管理员开通。配置完成后，从企业微信工作台重新进入即可。</p>
+    <p>企业微信登录尚未配置，请联系公司平台管理员开通。配置完成后，从企业微信工作台重新进入即可。</p>
     <a class="btn btn-primary" href="/">重新检查登录状态</a>
     <details><summary>查看问题编号</summary><code>{{ error_code }}</code></details>
   </div>
@@ -25,14 +25,14 @@
     {% else %}
     当前没有待指定经办人的事项。
     {% endif %}
-    也可<a class="text-link" href="/tasks/new">新建督办</a>。
+    也可<a class="text-link" href="/tasks/new">新建事项</a>。
   </p>
   {% endif %}
   <div class="error-actions">
     <a class="btn btn-primary" href="/">返回首页</a>
     {% if user %}
     <button type="button" class="btn btn-outline" onclick="history.back()">返回上一页</button>
-    {% if user.can_create %}<a class="btn btn-outline" href="/tasks/new">新建督办</a>{% endif %}
+    {% if user.can_create %}<a class="btn btn-outline" href="/tasks/new">新建事项</a>{% endif %}
     <a class="btn btn-outline" href="/logout">退出登录</a>
     {% else %}
     <a class="btn btn-outline" href="/login">重新登录</a>

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
-{% block title %}新建督办事项{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=4">{% endblock %}
+{% block title %}新建事项{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/minutes-review.css?v=4"><link rel="stylesheet" href="/static/css/frequency.css?v=1">{% endblock %}
 {% block content %}
 <ol class="steps" id="steps" aria-label="建单步骤">
   <li class="step is-active" data-step="1" aria-current="step"><span class="step-no">1</span>上传或手填</li>
@@ -12,7 +12,7 @@
   <div class="panel-head"><h2 class="panel-title" id="receiptHeading"></h2>
     <a class="text-link" href="/tasks/new" id="newBatch">继续建单</a></div>
   <div class="panel-body">
-    <p class="form-hint">已生成督办单，待负责人指派。通知已入队，企微送达情况以发送记录为准。</p>
+    <p class="form-hint">已生成事项单，待负责人指派。通知已入队，企微送达情况以发送记录为准。</p>
     <div id="receiptList"></div>
   </div>
 </section>
@@ -78,7 +78,7 @@
 <section class="panel" id="confirmPanel" hidden>
   <div class="panel-head">
     <h2 class="panel-title">{{ '核对并试跑' if pilot_trial else '确认并批量派发' }}</h2>
-    <span class="panel-hint">{{ '仅模拟各角色操作，不发消息、不生成正式督办单' if pilot_trial else '确认后生成督办单，提交给各主办部门负责人指定经办人' }}</span>
+    <span class="panel-hint">{{ '仅模拟各角色操作，不发消息、不生成正式事项单' if pilot_trial else '确认后生成事项单，提交给各主办部门负责人指定经办人' }}</span>
   </div>
   <div class="panel-body">
     <div class="inline-error" id="dispatchError" hidden role="alert"></div>
@@ -92,6 +92,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/js/frequency.js?v=1"></script>
 <script>
 (function () {
   var types = {{ types|tojson }};
@@ -240,6 +241,25 @@
     return it;
   }
 
+  const frequencyEditors = new WeakMap();
+  const defaults = id => types.find(t => Number(t.id) === Number(id))?.reminder_json;
+  async function verifyPlans() {
+    const selected = items.filter(it=>it.enabled);
+    const plans = await Promise.all(selected.map(it=>frequencyEditors.get(it).refresh(true)));
+    const failed = selected.find((it,i)=>!plans[i] || plans[i]!==frequencyEditors.get(it)?.result);
+    if (!failed) return true;
+    const i = items.indexOf(failed);
+    if (i<0) return false;
+    active = i;
+    if (itemsPanel.hidden) goStep2();
+    openItem(i,false);
+    const box = itemList.children[i].querySelector('.frequency-box');
+    box.open = true;
+    box.scrollIntoView({block:'center'});
+    DB.showError(itemsError,'第 '+(i+1)+' 条 · 请核对催报频率后重试');
+    return false;
+  }
+
   function buildCard(item, idx) {
     var card = document.createElement('article');
     card.className = 'item-card' + (item.enabled ? '' : ' is-off');
@@ -262,6 +282,7 @@
         '<label class="field"><span>来源 / 依据 *</span><input class="input" type="text" data-field="source" maxlength="200" placeholder="如：2026 年第 9 期月度经营分析会纪要"></label>' +
         '<label class="field"><span>事项产生时间 *</span><input class="input" type="date" data-field="occurred_on"></label>' +
         '<label class="field"><span>截止日期 *</span><input class="input" type="date" data-field="due_on"></label>' +
+        '<div class="frequency-editor field-full"></div>' +
         '<div class="field field-full form-hint" data-role="hints" hidden></div>' +
         '<label class="field field-full"><span>主办部门 *</span>' +
         (pilot ? '<input type="search" class="input" data-filter="owner" aria-label="搜索主办部门" placeholder="输入部门名筛选下方列表">' : '') +
@@ -302,6 +323,12 @@
       optional.append(card.querySelector('.chip-group').closest('.field'),card.querySelector('[data-role=conflict]'),
         card.querySelector('[data-role=chosen]'),card.querySelector('[data-role=resolution]'),card.querySelector('textarea').closest('.field'));
     }
+    const editor = Frequency.picker(card.querySelector('.frequency-editor'),item,defaults,()=>{
+      updateRow(card,item);
+      updateCounts();
+      draft.edit();
+    });
+    frequencyEditors.set(item,editor);
     updateCardReviewer(card, item);
     updateRow(card, item);
     return card;
@@ -433,9 +460,10 @@
     return errors;
   }
 
-  const fields = ['title','type_id','source','occurred_on','due_on','owner_dept_id','description','helper_dept_ids'];
+  const fields = ['title','type_id','source','occurred_on','due_on','owner_dept_id','description','helper_dept_ids','frequency'];
   function changed(it, key) {
     if (!it.original) return false;
+    if (key === 'frequency') return !!it.frequency;
     if (key === 'helper_dept_ids') return it[key].slice().sort().join() !== it.original[key].slice().sort().join();
     return it[key] !== it.original[key];
   }
@@ -637,6 +665,7 @@
         title: String(it.title || '').trim(),
         description: String(it.description || '').trim(),
         type_id: Number(it.type_id),
+        frequency: it.frequency || undefined,
         source: String(it.source || '').trim(),
         occurred_on: it.occurred_on,
         due_on: it.due_on,
@@ -656,6 +685,7 @@
   function renderConfirm() {
     var list = items.filter(function (it) { return it.enabled; });
     var rows = list.map(function (it, n) {
+      const plan = frequencyEditors.get(it)?.result;
       var rv = reviewerMap[String(it.owner_dept_id)];
       var helpers = it.helper_dept_ids.map(function (id) {
         var names = helperNames[String(id)] || [];
@@ -669,6 +699,9 @@
             (it.helperResolution ? ' · '+ decisionNames[it.helperResolution.choice] + (helpers.length ? '' : '，无需知会') : '') +
             (it.resolved ? ' · 原文协办「'+DB.escapeHtml(it.unmatched.join('、'))+'」已核对，'+(helpers.length?'按所选部门知会':'本条无需知会') : '') +
             ' · 截止 ' + DB.escapeHtml(it.due_on) + '</div>' +
+          (plan ? '<div class="frequency-confirm">'+(it.frequency?'本事项自定义':'跟随系统默认')+' · '+
+            DB.escapeHtml(plan.label)+'<br>'+DB.escapeHtml(plan.next_text)+'</div>'+
+            '<div class="confirm-meta">'+DB.escapeHtml([plan.hint,plan.alerts].filter(Boolean).join(' · '))+'</div>' : '') +
         '</div>' +
         '<div class="confirm-reviewer">' + (pilot ? '模拟经办 · '+DB.escapeHtml(workerLabel(rv.members.find(m=>m.id===it.worker)))+'<br>负责人 · ' : '派发至：') + DB.escapeHtml(rv ? rv.name + '（' + rv.source_label + '）' : '—') + '</div>' +
         '<button type="button" class="link-btn" data-revise="' + items.indexOf(it) + '">修改</button>' +
@@ -722,6 +755,7 @@
       }
       return;
     }
+    if (!pendingId && !await verifyPlans()) return;
     renderConfirm();
     DB.clearError(dispatchError);
     uploadPanel.hidden = true;
@@ -800,6 +834,27 @@
     DB.setBusy(dispatchBtn,true,pilot?'正在模拟办理…':'正在派发…');
     let sending = false;
     try {
+      if (!pendingId) {
+        // A global default can change while this tab sits on the confirmation page.
+        const selected = items.filter(it=>it.enabled);
+        const summary = () => JSON.stringify(selected.map(it=>{
+          const p = frequencyEditors.get(it)?.result;
+          return p && [p.label,p.hint,p.next_text,p.alerts];
+        }));
+        const before = summary();
+        if (!await verifyPlans()) {
+          busy = backBtn.disabled = false;
+          DB.setBusy(dispatchBtn,false);
+          return;
+        }
+        if (before!==summary()) {
+          renderConfirm();
+          busy = backBtn.disabled = false;
+          DB.setBusy(dispatchBtn,false);
+          DB.showError(dispatchError,'催报安排已更新，请核对下方计划再派发。');
+          return;
+        }
+      }
       if (pilot) {
         confirmSummary.querySelector('.trial-result')?.remove();
         const res = await DB.api('POST','/api/v1/tasks/trial',{items:payloadItems()});
@@ -1026,6 +1081,7 @@
         item.description=t.value;
         checkHelpers(item);
       } else item[field] = t.value;
+      if (field==='type_id' || field==='due_on') frequencyEditors.get(item).refresh();
     }
     updateRow(card,item);
     updateCounts();

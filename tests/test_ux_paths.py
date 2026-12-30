@@ -21,12 +21,12 @@ def test_admin_create_entry_on_home_ledger_and_nav(client, demo_db):
     home = client.get("/")
     assert home.status_code == 200
     assert 'href="/tasks/new"' in home.text
-    assert "新建督办" in home.text
+    assert "新建事项" in home.text
     assert "退出" in home.text
     ledger = client.get("/ledger")
     assert ledger.status_code == 200
     assert 'href="/tasks/new"' in ledger.text
-    assert "新建督办" in ledger.text
+    assert "新建事项" in ledger.text
     config = client.get("/admin/config")
     assert config.status_code == 200
     assert 'href="/tasks/new"' in config.text
@@ -37,7 +37,7 @@ def test_admin_create_entry_on_home_ledger_and_nav(client, demo_db):
     home_lead = client.get("/")
     assert home_lead.status_code == 200
     assert 'href="/tasks/new"' not in home_lead.text
-    assert "新建督办" not in home_lead.text
+    assert "新建事项" not in home_lead.text
     assert "退出" in home_lead.text
     assert client.get("/tasks/new").status_code == 403
 

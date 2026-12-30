@@ -18,6 +18,9 @@
     <select class="select" name="period">
       <option value="weekly"{{ ' selected' if r.period == 'weekly' }}>每周</option>
       <option value="monthly"{{ ' selected' if r.period == 'monthly' }}>每月</option>
+      <option value="quarterly"{{ ' selected' if r.period == 'quarterly' }}>每季度</option>
+      <option value="yearly"{{ ' selected' if r.period == 'yearly' }}>每年</option>
+      <option value="deadline"{{ ' selected' if r.period == 'deadline' }}>仅到期提醒</option>
       <option value="interval"{{ ' selected' if r.period == 'interval' }}>自定义间隔</option>
     </select>
   </label>
@@ -27,14 +30,26 @@
       {% for i in range(1, 8) %}<option value="{{ i }}"{{ ' selected' if r.weekday == i }}>周{{ ['一', '二', '三', '四', '五', '六', '日'][i - 1] }}</option>{% endfor %}
     </select>
   </label>
-  <label class="field period-field" data-period="monthly">
-    <span>每月几日（1-28）</span>
-    <input class="input" type="number" name="day" min="1" max="28" value="{{ r.day if r.day else 1 }}">
+  <label class="field period-field" data-period="quarterly">
+    <span>季度月份</span>
+    <select class="select" name="quarter_month">
+      {% for i in range(1,4) %}<option value="{{ i }}"{{ ' selected' if r.quarter_month == i }}>第{{ ['一','二','三'][i-1] }}个月（{{ i }}、{{ i+3 }}、{{ i+6 }}、{{ i+9 }} 月）</option>{% endfor %}
+    </select>
   </label>
-  <label class="field period-field" data-period="monthly">
-    <span>年度任务催报</span>
+  <label class="field period-field" data-period="yearly">
+    <span>月份</span>
+    <select class="select" name="month">
+      {% for i in range(1,13) %}<option value="{{ i }}"{{ ' selected' if r.month == i }}>{{ i }} 月</option>{% endfor %}
+    </select>
+  </label>
+  <label class="field period-field" data-period="monthly quarterly yearly">
+    <span>日期（1–31，短月取月末）</span>
+    <input class="input" type="number" name="day" min="1" max="31" value="{{ r.day if r.day else 1 }}">
+  </label>
+  <label class="field period-field" data-period="weekly monthly quarterly yearly">
+    <span>未报追催</span>
     <span><input type="checkbox" name="annual_followup"{{ ' checked' if r.annual_followup }}>
-      3 天后再次提醒，本月报告确认后停催</span>
+      首催成功满 3 天后追催一次，跨期、超过截止日或已确认则不追催</span>
   </label>
   <label class="field period-field" data-period="interval">
     <span>间隔天数（1-365）</span>
@@ -70,6 +85,7 @@
     <span class="panel-hint">共 {{ types|length }} 个类型 · 点击展开编辑</span>
   </div>
   <div class="panel-body">
+    <p class="form-hint">默认规则仅用于新派发事项。停用类型只限制新建，已派发事项仍按原计划提醒。单张调整请到事项详情。</p>
     <div class="config-list">
       {% for t in types %}
       <details class="config-card">
@@ -114,10 +130,12 @@
 {% if tab == 'roles' %}
 <section class="panel">
   <div class="panel-head">
-    <h2 class="panel-title">转交清单</h2>
+    <h2 id="transfers" class="panel-title">转交清单</h2>
     <span class="panel-hint">缺少经办人、人员调岗、停用或审核职责冲突的未办结事项 · 共 {{ transfers|length }} 项</span>
   </div>
   <div class="panel-body">
+    <button type="button" class="btn btn-outline btn-sm" id="syncReviewers">同步未办结事项负责人</button>
+    <div id="syncResult" role="status"></div>
     {% if transfers %}
     <div class="transfer-list">
       {% for t in transfers %}
@@ -130,8 +148,15 @@
             {% if t.assignee_inactive %}<span class="tag tag-warn">{{ "经办人已停用" if t.assignee_disabled else "经办人已调岗" }}</span>{% endif %}
             {% if t.reviewer_inactive %}<span class="tag tag-warn">{{ "部门负责人已停用" if t.reviewer_disabled else "审核人待交接" }}</span>{% endif %}
           </div>
-          {% if t.reviewer_inactive %}
-          <p class="form-hint">审核人待交接：请选择主办部门在职成员接任。</p>
+          {% if t.no_final %}
+          <p class="form-hint">缺少独立复核人。请恢复或补充未参与经办和初审的管理员，或改派给可选审核人。</p>
+          {% elif t.reviewer_inactive %}
+          <p class="form-hint">审核人待交接，请选择主办部门在职成员接任。已签意见保留。</p>
+          {% endif %}
+          {% if t.lost_signers %}
+          <p class="form-hint">待签人员已失效　{{ t.lost_signers|map(attribute='name')|join('、') }}。核实可见范围后，可终止失效人员的待签，保留其他签批和原材料。</p>
+          <input class="input" data-end-note aria-label="终止原因" placeholder="填写终止原因（必填）">
+          <button type="button" class="btn btn-outline" data-end-sign="{{ t.id }}" data-version="{{ t.version }}">终止失效签批</button>
           {% endif %}
         </div>
         <div class="transfer-side">
@@ -142,7 +167,7 @@
           </select>
           <button type="button" class="btn btn-primary btn-sm" data-transfer-btn="{{ t.id }}" data-version="{{ t.version }}">转交</button>
           {% endif %}
-          {% if t.reviewer_inactive %}
+          {% if t.reviewer_inactive and t.candidate_reviewers %}
           <select class="select" data-reassign-select="{{ t.id }}" aria-label="选择新审核人">
             <option value="">选择新审核人</option>
             {% for m in t.candidate_reviewers %}<option value="{{ m.userid }}">{{ m.name }}{% if m.position %} · {{ m.position }}{% endif %}</option>{% endfor %}
@@ -203,10 +228,10 @@
           <tr>
             <td data-label="身份">高管</td>
             <td data-label="怎么判定">属于「高管部门」的成员</td>
-            <td data-label="能做什么">只读查看授权范围内的事项、督办台账与经营看板</td>
+            <td data-label="能做什么">只读查看授权范围内的事项、事项台账与经营看板</td>
           </tr>
           <tr>
-            <td data-label="身份">督办管理员</td>
+            <td data-label="身份">平台管理员</td>
             <td data-label="怎么判定">{% for a in admins %}{{ a.name }}{% if not loop.last %}、{% endif %}{% else %}未设置{% endfor %}</td>
             <td data-label="能做什么">复核销号、更正、作废与配置（命令行 grant-admin 授予）</td>
           </tr>
@@ -317,7 +342,8 @@
     var sel = form.querySelector('[name="period"]');
     if (!sel) return;
     Array.prototype.forEach.call(form.querySelectorAll('.period-field'), function (el) {
-      el.hidden = el.getAttribute('data-period') !== sel.value;
+      el.hidden = !el.dataset.period.split(' ').includes(sel.value);
+      el.querySelectorAll('input,select').forEach(input=>input.disabled=el.hidden);
     });
   }
 
@@ -325,13 +351,15 @@
     var period = form.querySelector('[name="period"]').value;
     var rule = {
       period: period,
-      annual_followup: form.querySelector('[name="annual_followup"]').checked,
+      annual_followup: !form.elements.annual_followup.disabled && form.elements.annual_followup.checked,
       time: form.querySelector('[name="time"]').value || '09:00',
       lead_days: Number(form.querySelector('[name="lead_days"]').value),
       overdue_every_days: Number(form.querySelector('[name="overdue_every_days"]').value)
     };
     if (period === 'weekly') rule.weekday = Number(form.querySelector('[name="weekday"]').value);
-    if (period === 'monthly') rule.day = Number(form.querySelector('[name="day"]').value);
+    if (['monthly','quarterly','yearly'].includes(period)) rule.day = Number(form.elements.day.value);
+    if (period === 'quarterly') rule.quarter_month = Number(form.elements.quarter_month.value);
+    if (period === 'yearly') rule.month = Number(form.elements.month.value);
     if (period === 'interval') rule.every_days = Number(form.querySelector('[name="every_days"]').value);
     return rule;
   }
@@ -390,6 +418,40 @@
     });
   }
 
+  document.querySelectorAll('[data-end-sign]').forEach(btn => {
+    btn.onclick = async () => {
+      const item=btn.closest('.transfer-item'), note=item.querySelector('[data-end-note]').value.trim();
+      const error=item.querySelector('.inline-error');
+      if (!note) return DB.showError(error,'请填写终止原因');
+      btn.disabled=true;
+      try {
+        await DB.api('POST','/api/v1/tasks/'+btn.dataset.endSign+'/actions',
+          {action:'end_unavailable_sign',version:Number(btn.dataset.version),note});
+        noticeGo('失效签批已终止，原审核环节保留','roles');
+      } catch(e) { btn.disabled=false; DB.showError(error,e.message); }
+    };
+  });
+  const syncButton = document.getElementById('syncReviewers');
+  if (syncButton) syncButton.onclick = async () => {
+    const out=document.getElementById('syncResult');
+    syncButton.disabled=true;
+    try {
+      const r=await DB.api('POST','/api/v1/jobs/sync-reviewers',{});
+      out.textContent='已更新 '+r.updated_count+' 项，未变 '+r.unchanged_count+' 项，需处理 '+r.skipped.length+' 项。';
+      r.skipped.forEach(s=>{
+        const a=document.createElement('a');
+        a.className='text-link'; a.style.display='block'; a.href='/tasks/'+s.id;
+        a.textContent='事项 #'+s.id+'　'+(s.message||'请核对部门负责人及可见范围');
+        out.append(a);
+      });
+      if (r.updated_count) {
+        const a=document.createElement('a'); a.href='/admin/config?tab=roles'; a.className='text-link';
+        a.textContent='刷新转交清单'; out.append(a);
+        document.querySelectorAll('.transfer-item button').forEach(b=>b.disabled=true);
+      }
+    } catch(e) {out.textContent=e.message;}
+    finally {syncButton.disabled=false;}
+  };
   // ---------------- 转交 ----------------
   Array.prototype.forEach.call(document.querySelectorAll('[data-transfer-btn]'), function (btn) {
     btn.addEventListener('click', async function () {

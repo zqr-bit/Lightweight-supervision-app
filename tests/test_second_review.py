@@ -94,7 +94,9 @@ def test_17_typo_and_new_annual_project(conn):
     step(conn,tid,ADMIN,"amend",dt(2027,1,5,11),payload=dict(title="乙项目发票复核"))
     assert jobs.generate_reminders(conn,dt(2027,1,5,12))["planned"]==2
     assert wf.home_data(conn,wf.user_context(conn,WORKER),today=dt(2027,1,5).date())["todo"][0]["id"]==tid
-    assert jobs.generate_reminders(conn,dt(2027,1,8,10))["planned"]==2
+    assert jobs.dispatch_pending(conn,dt(2027,1,5,12))["sent"]==2
+    assert jobs.generate_reminders(conn,dt(2027,1,8,10))["planned"]==0
+    assert jobs.generate_reminders(conn,dt(2027,1,8,12))["planned"]==2
 
 
 @pytest.mark.parametrize("sent",[False,True])
@@ -106,8 +108,10 @@ def test_18_one_notice_per_confirmation_window(conn,sent):
     assert jobs.generate_reminders(conn,dt(2027,1,5,11))["planned"]==0
     jobs.dispatch_pending(conn,dt(2027,1,5,11))
     assert conn.execute("SELECT count(*) n FROM notifications WHERE status='sent'").fetchone()["n"]==1
-    assert jobs.generate_reminders(conn,dt(2027,1,8,10))["planned"]==1
-    assert jobs.dispatch_pending(conn,dt(2027,1,8,10))["sent"]==1
+    follow_hour=10 if sent else 11
+    assert jobs.generate_reminders(conn,dt(2027,1,8,follow_hour-1,59))["planned"]==0
+    assert jobs.generate_reminders(conn,dt(2027,1,8,follow_hour))["planned"]==1
+    assert jobs.dispatch_pending(conn,dt(2027,1,8,follow_hour))["sent"]==1
     step(conn,tid,"liqiang","confirm_progress",dt(2027,1,8,11))
     assert jobs.generate_reminders(conn,dt(2027,1,8,12))["planned"]==0
 
@@ -153,4 +157,8 @@ def test_18_new_round_and_reviewer_have_their_own_requests(conn):
     assert jobs.generate_reminders(conn,dt(2027,1,6,14))["planned"]==0
     jobs.dispatch_pending(conn,dt(2027,1,6,14))
     assert conn.execute("SELECT COUNT(*) AS n FROM notifications WHERE recipient_id='chenjie' AND status='sent'").fetchone()["n"]==1
-    assert jobs.generate_reminders(conn,dt(2027,1,8,10))["planned"]==1
+    assert jobs.generate_reminders(conn,dt(2027,1,8,10))["planned"]==0
+    assert jobs.generate_reminders(conn,dt(2027,1,9,13,59))["planned"]==0
+    assert jobs.generate_reminders(conn,dt(2027,1,9,14))["planned"]==1
+    assert jobs.dispatch_pending(conn,dt(2027,1,9,14))["sent"]==1
+    assert conn.execute("SELECT recipient_id FROM notifications ORDER BY id DESC LIMIT 1").fetchone()["recipient_id"]=="chenjie"

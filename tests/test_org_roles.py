@@ -49,7 +49,7 @@ def test_strategy_dept_member_can_create_and_dispatch(conn, client):
     login(client, "liuyang")
     home = client.get("/")
     assert home.status_code == 200
-    assert 'href="/tasks/new"' in home.text and "新建督办" in home.text
+    assert 'href="/tasks/new"' in home.text and "新建事项" in home.text
     assert 'href="/admin/config"' not in home.text
     new_page = client.get("/tasks/new")
     assert new_page.status_code == 200
@@ -196,7 +196,7 @@ def test_org_config_page_shows_settings_without_role_checkboxes(conn, client):
     assert "组织与权限" in html and 'id="orgSettingsForm"' in html
     assert 'value="10" selected' in html and 'value="1" selected' in html
     assert "战略经营部" in html and "高管部门（只读全公司）" in html
-    assert "督办管理员" in html and "张伟" in html
+    assert "平台管理员" in html and "张伟" in html
     assert 'name="role_admin"' not in html and 'name="role_exec"' not in html
     assert "编辑角色" not in html and "成员与角色权限" not in html
     logout(client)

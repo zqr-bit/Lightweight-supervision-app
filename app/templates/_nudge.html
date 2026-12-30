@@ -1,0 +1,7 @@
+{% if item.can_nudge %}
+<button type="button" class="btn btn-sm btn-outline" data-nudge="{{ item.id }}" data-version="{{ item.version }}">催办</button>
+<small role="status" style="display:block;white-space:normal"></small>
+{% elif item.nudge_reason %}
+<small style="display:block;white-space:normal">{{ item.nudge_reason }}</small>
+{% if user.is_admin and item.nudge_transfer %}<a class="text-link" href="/admin/config?tab=roles#transfers">转交清单</a>{% endif %}
+{% endif %}

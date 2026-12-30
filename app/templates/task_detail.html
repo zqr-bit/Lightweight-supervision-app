@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ task.title }}{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/frequency.css?v=1">{% endblock %}
 {% block content %}
 {% set t = task %}
 <div class="detail-grid">
@@ -31,6 +32,15 @@
           {% endif %}
         </dl>
 
+        {% if t.schedule %}
+        <div class="frequency-info">
+          <strong>催报频率</strong>　{{ t.schedule.source }} · {{ t.schedule.label }}
+          {% if t.schedule.report_text %}<div>{{ t.schedule.report_text }}</div>{% endif %}
+          <div class="frequency-next">{{ t.schedule.next_text }}</div>
+          <div class="frequency-hint">{{ t.schedule.hint }}</div>
+          <div class="frequency-alerts">{{ t.schedule.alerts }}</div>
+        </div>
+        {% endif %}
         {% if t.description %}
         <div class="desc-block">
           <h3 class="desc-title">事项描述</h3>
@@ -93,9 +103,10 @@
         </div>
         {% endif %}
         <div class="inline-error" id="actionError" hidden role="alert"></div>
+        {% with item=t %}{% include "_nudge.html" %}{% endwith %}
         {% set acts = t.allowed_actions %}
 
-        {% if t.stage == 'pending_assign' and 'assign' not in acts and acts %}
+        {% if t.stage == 'pending_assign' and 'assign' not in acts and acts and not t.nudge_reason %}
         <p class="action-lead muted">已派发给主办部门负责人 {{ t.reviewer_name }}，等待其指定经办人。</p>
         {% endif %}
 
@@ -165,6 +176,16 @@
         {% endif %}
 
         {% if 'amend' in acts %}
+        {% if user.is_admin and task.schedule %}
+        <details class="reject-box" id="frequencyEdit">
+          <summary>调整催报频率</summary>
+          <p class="form-hint">当前为{{ task.schedule.label }}。调整只影响本事项，在途报告仍按原期次办理。</p>
+          <div class="frequency-editor"></div>
+          <label class="field"><span>调整原因 *</span><input class="input" id="frequencyNote" maxlength="500" placeholder="如：按季度汇报项目进度"></label>
+          <div class="inline-error" role="alert" id="frequencyError" hidden></div>
+          <button type="button" class="btn btn-outline btn-block" id="frequencySave">保存催报频率</button>
+        </details>
+        {% endif %}
         <details class="reject-box" id="amendBox">
           {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
           <summary>{{ '调整截止日期' if owner_locked else '更正事项信息 · 调整截止日期' }}</summary>
@@ -236,13 +257,14 @@
 
     <div class="side-links">
       <a class="text-link" href="/">← 返回我的待办</a>
-      {% if show_ledger %}<a class="text-link" href="/ledger">督办台账</a>{% endif %}
+      {% if show_ledger %}<a class="text-link" href="/ledger">事项台账</a>{% endif %}
     </div>
   </aside>
 </div>
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/js/frequency.js?v=1"></script>
 <script>
 (function () {
   var taskId = {{ task.id }};
@@ -294,6 +316,49 @@
   if (transferBtn) transferBtn.addEventListener('click', function () {
     run(transferBtn, { action: 'transfer', assignee_id: document.getElementById('transferSelect').value }, '已转交经办人');
   });
+  {% if user.is_admin and task.schedule and 'amend' in task.allowed_actions %}
+  const edit = document.getElementById('frequencyEdit');
+  const save = document.getElementById('frequencySave');
+  const error = document.getElementById('frequencyError');
+  const reason = document.getElementById('frequencyNote');
+  const choice = {type_id:{{ task.type_id|tojson }},due_on:{{ task.due_on|tojson }},frequency:null};
+  const defaultRule = {{ task.schedule.default_rule|tojson }};
+  let editor;
+  edit.addEventListener('toggle',()=>{
+    if (!edit.open || editor) return;
+    const root = edit.querySelector('.frequency-editor');
+    editor = Frequency.picker(root,choice,()=>defaultRule,()=>DB.clearError(error),taskId);
+    const panel = root.querySelector('details');
+    panel.open = true;
+    panel.querySelector('summary').addEventListener('click',event=>event.preventDefault());
+  });
+  save.addEventListener('click',async()=>{
+    DB.clearError(error);
+    if (!reason.value.trim()) {
+      DB.showError(error,'请填写调整原因');
+      reason.focus();
+      return;
+    }
+    const previous = editor.result;
+    DB.setBusy(save,true);
+    try {
+      const result = await editor.refresh(true);
+      if (!result) return;
+      if (previous && ['label','next_text','alerts','hint'].some(key=>previous[key]!==result[key])) {
+        DB.showError(error,'计划已更新，请核对后保存。');
+        return;
+      }
+      await DB.api('POST','/api/v1/tasks/'+taskId+'/frequency',{
+        version, frequency:choice.frequency, note:reason.value.trim()
+      });
+      DB.go('/tasks/'+taskId,'已调整本事项催报频率');
+    } catch (e) {
+      DB.showError(error,e.message || '调整失败，请重试');
+    } finally {
+      DB.setBusy(save,false);
+    }
+  });
+  {% endif %}
   var amendOwner = document.getElementById('amendOwner');
   var amendAssignee = document.getElementById('amendAssignee');
   function syncAmendAssignees() {

@@ -1,4 +1,4 @@
-/* 经营督办 · 全局脚本：接口请求封装、页面通用交互（无第三方依赖） */
+/* 经营闭环 · 全局脚本：接口请求封装、页面通用交互（无第三方依赖） */
 (function () {
   'use strict';
 
@@ -231,3 +231,20 @@
     }
   });
 })();
+
+document.addEventListener('click', async function (event) {
+  const btn = event.target.closest('[data-nudge]');
+  if (!btn || btn.disabled) return;
+  const status = btn.nextElementSibling;
+  btn.disabled = true;
+  status.textContent = '提交中…';
+  try {
+    const result = await DB.api('POST', '/api/v1/tasks/' + btn.dataset.nudge + '/nudge',
+                                {version: Number(btn.dataset.version)});
+    status.textContent = result.message;
+  } catch (error) {
+    status.textContent = error.message || '催办提交失败，请重试';
+  } finally {
+    btn.disabled = false;
+  }
+});

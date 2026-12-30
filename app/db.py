@@ -33,8 +33,8 @@ class Rehearsal(sqlite3.Connection):
 
 
 _TABLES_IN_DROP_ORDER = [
-    "md_pairs", "md_staff", "md_units",
-    "proof_rounds", "task_rounds", "dispatch_receipts", "editor_drafts", "task_history",
+    "pilot_runs", "md_pairs", "md_staff", "md_units",
+    "report_periods", "task_schedules", "proof_rounds", "task_rounds", "dispatch_receipts", "editor_drafts", "task_history",
     "reviewer_holds", "task_signers", "notifications", "event_files", "events", "task_helpers", "tasks",
     "files", "task_types", "app_settings", "roles", "memberships", "users", "departments",
 ]
@@ -243,6 +243,12 @@ def migrate_db(conn: sqlite3.Connection | None = None) -> None:
             conn.close()
 
 
+def _upgrade_reporting(conn):
+    from . import schedules
+    rounds.upgrade(conn)
+    schedules.upgrade(conn)
+
+
 def _upgrade_annual_policy(conn):
     # Only infer the original built-in name once. Later edits keep the stored policy.
     if conn.execute("SELECT 1 FROM app_settings WHERE key = 'annual_policy_v1'").fetchone():
@@ -269,14 +275,14 @@ def init_db() -> None:
                         conn.execute("INSERT INTO task_types (name, reminder_json, active) VALUES (?, ?, 1)",
                                      (name, json.dumps(rule, ensure_ascii=False)))
                 _upgrade_annual_policy(conn)
-                rounds.upgrade(conn)
+                _upgrade_reporting(conn)
             return
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.execute("PRAGMA journal_mode = WAL")
         migrate_db(conn)
         with tx(conn):
             _upgrade_annual_policy(conn)
-            rounds.upgrade(conn)
+            _upgrade_reporting(conn)
     finally:
         conn.close()
 

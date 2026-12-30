@@ -1,4 +1,4 @@
-"""经营督办 · FastAPI 入口：页面路由、/api/v1 接口、会话登录与企微授权。"""
+"""经营闭环 · FastAPI 入口：页面路由、/api/v1 接口、会话登录与企微授权。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import config, db, drafts, jobs, minutes, wecom, workflow
+from . import config, db, drafts, jobs, minutes, wecom, workflow, pilot
 from .timeutil import cn_date, md, now_bj, today_bj
 from .workflow import AppError
 
@@ -111,7 +111,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="金开新能 · 经营督办", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="金开新能 · 经营闭环", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -358,7 +358,7 @@ def login_page(request: Request, conn=Depends(get_conn), next: str = "/"):
     next_url = safe_next(next)
     uid = read_session_userid(request)
     current_user = workflow.user_context(conn, uid) if uid else None
-    ctx = base_ctx(request, None, active="", banner_title="经营督办",
+    ctx = base_ctx(request, None, active="", banner_title="经营闭环",
                    banner_summary="本地模拟登录。请选择一位成员身份进入。")
     ctx.update({"users": _login_users(conn), "next": next_url, "current_user": current_user, "error": None})
     return render(request, "login.html", ctx)
@@ -370,7 +370,7 @@ def login_submit(request: Request, conn=Depends(get_conn), userid: str = Form(""
         return _error_page(request, 403, "MOCK_LOGIN_DISABLED", "生产环境已关闭模拟登录，请从企业微信工作台进入本应用。")
     user = workflow.user_context(conn, userid.strip())
     if not user:
-        ctx = base_ctx(request, None, active="", banner_title="经营督办",
+        ctx = base_ctx(request, None, active="", banner_title="经营闭环",
                        banner_summary="本地模拟登录。请选择一位成员身份进入。")
         ctx.update({"users": _login_users(conn), "next": safe_next(next), "current_user": None,
                     "error": "该模拟成员不存在或已停用，请重新选择。"})
@@ -477,6 +477,7 @@ def page_home(request: Request, conn=Depends(get_conn),
     items = data[tab]
     ctx = base_ctx(request, user, active="home", banner_title="我的待办", banner_summary=data["summary"])
     ctx.update({
+        "pilot": pilot.mine(conn,user["userid"]),
         "tab": tab, "items": items, "counts": data["counts"], "data": data,
         "overdue_total": data["overdue_total"],
         "types": workflow.list_task_types(conn), "depts": workflow.dept_options(conn),
@@ -504,7 +505,7 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         raise AppError(403, "FORBIDDEN", "你没有权限查看该部门的事项")
     if scope_depts is not None and not scope_depts:
         # 仅与本人相关（无管理范围）时不会进入台账页，此处兜底
-        raise AppError(403, "FORBIDDEN", "你没有权限查看督办台账")
+        raise AppError(403, "FORBIDDEN", "你没有权限查看事项台账")
     annual = period == "year" and bool(bucket and bucket != "overdue")
     page_size = 10
     res = workflow.list_tasks(conn, user, dept_id=did, type_id=tid, bucket=bucket or None,
@@ -527,7 +528,7 @@ def page_ledger(request: Request, conn=Depends(get_conn),
         summary += f" · {workflow.STAGE_LABELS[stage]}"
     if bucket:
         summary += f" · 统计日 {as_of_date.isoformat()} · {workflow.BUCKET_LABELS[bucket]}"
-    ctx = base_ctx(request, user, active="ledger", banner_title="督办台账", banner_summary=summary)
+    ctx = base_ctx(request, user, active="ledger", banner_title="事项台账", banner_summary=summary)
     ctx.update({
         "items": res["items"], "total": total, "page": page_no, "total_pages": total_pages,
         "has_prev": page_no > 1, "has_next": page_no < total_pages,
@@ -549,7 +550,7 @@ def page_ledger(request: Request, conn=Depends(get_conn),
 def page_task_new(request: Request, conn=Depends(get_conn)):
     user = page_user(request, conn)
     if not user["can_create"]:
-        raise AppError(403, "FORBIDDEN", "仅战略经营部可新建督办事项")
+        raise AppError(403, "FORBIDDEN", "仅战略经营部可新建事项")
     types = [t for t in workflow.list_task_types(conn) if t["active"]]
     pilot = config.MDM_PILOTS is not None and not config.MDM_LIVE
     if pilot:
@@ -571,10 +572,10 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
         for p in sorted(config.SAMPLES_DIR.glob("*.txt")):
             samples.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
     today = today_bj()
-    ctx = base_ctx(request, user, active="new", banner_title="新建督办事项",
-                   banner_summary="两人试用 · 使用中台在职名册模拟办理，不发消息、不生成正式督办单。" if pilot else "上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
+    ctx = base_ctx(request, user, active="new", banner_title="新建事项",
+                   banner_summary="两人试用 · 使用中台在职名册模拟办理，不发消息、不生成正式事项单。" if pilot else "上传会议纪要，一次提取全部待办，在清单中核对后批量派发。")
     if config.MDM_LIVE:
-        ctx["banner_summary"] = "正式派发将写入督办台账，并向相关人员发送企微消息。请核对主办和协办部门。"
+        ctx["banner_summary"] = "正式派发将写入事项台账，并向相关人员发送企微消息。请核对主办和协办部门。"
         samples = []
     ctx.update({
         "types": types, "depts": depts, "samples": samples,
@@ -740,11 +741,16 @@ def _config_transfers(conn, user: dict) -> list[dict]:
         workflow._TASK_SELECT +
         " WHERE t.stage NOT IN ('closed', 'cancelled') ORDER BY t.due_on, t.id"
     ).fetchall()
+    from . import signatures
     tasks = []
     for r in rows:
         missing = r["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,r["owner_dept_id"],r["reviewer_id"])
-        if missing or not r["reviewer_active"] or (r["assignee_id"] and not r["assignee_active"]):
-            tasks.append(dict(r, no_candidates=missing))
+        no_final = not workflow.final_reviewers(conn,dict(r))
+        stale = signatures.unavailable(conn,r) if r["sign_pending"] else []
+        need_reviewer = (not r["reviewer_active"] and r["stage"]!="final_review") or no_final
+        if missing or need_reviewer or stale or (r["assignee_id"] and not r["assignee_active"]):
+            tasks.append(dict(r, no_candidates=missing, no_final=no_final,
+                              lost_signers=stale, need_reviewer=need_reviewer))
     ids = [t["id"] for t in tasks]
     helpers = workflow._helpers_map(conn, ids)
     last_events = workflow._last_events_map(conn, ids)
@@ -758,9 +764,9 @@ def _config_transfers(conn, user: dict) -> list[dict]:
         d["assignee_disabled"] = t["assignee_id"] in disabled
         d["reviewer_disabled"] = t["reviewer_id"] in disabled
         d["assignee_inactive"] = bool(t["assignee_id"]) and not bool(t["assignee_active"])
-        d["reviewer_inactive"] = not bool(t["reviewer_active"])
+        d["reviewer_inactive"] = t["need_reviewer"]
         d["candidate_assignees"] = [m for m in workflow.assignee_candidates(conn, t["owner_dept_id"],t["reviewer_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["assignee_inactive"] else []
-        d["candidate_reviewers"] = [m for m in workflow.reviewer_candidates(conn, t["owner_dept_id"]) if m["userid"] not in (t["reviewer_id"],t["assignee_id"])] if d["reviewer_inactive"] else []
+        d["candidate_reviewers"] = workflow.handover_candidates(conn,t) if d["reviewer_inactive"] else []
         out.append(d)
     return out
 
@@ -890,6 +896,22 @@ def api_create_task(request: Request, conn=Depends(get_conn), payload: dict = Bo
     user = api_user(request, conn)
     res = workflow.create_task(conn, user["userid"], payload, request_id=request.headers.get("Idempotency-Key"))
     return _workflow_response(conn, res, 201)
+
+
+@app.post("/api/v1/reminder-preview")
+def api_schedule_preview(request: Request,conn=Depends(get_conn),payload: dict=Body(...)):
+    return workflow.schedule_preview(conn,api_user(request,conn),payload)
+
+
+@app.post("/api/v1/tasks/{task_id}/frequency")
+def api_frequency(task_id: int,request: Request,conn=Depends(get_conn),payload: dict=Body(...)):
+    return workflow.change_frequency(conn,api_user(request,conn)["userid"],task_id,payload)
+
+
+@app.post("/api/v1/tasks/{task_id}/nudge")
+def api_nudge(task_id: int, request: Request, conn=Depends(get_conn), payload: dict = Body(...)):
+    user = api_user(request, conn)
+    return _workflow_response(conn, workflow.nudge(conn, task_id, user["userid"], payload.get("version")))
 
 
 @app.post("/api/v1/tasks/trial")
@@ -1037,3 +1059,21 @@ def api_notifications(request: Request, conn=Depends(get_conn), limit: int = 50)
         raise AppError(403, "FORBIDDEN", "仅战略经营部管理员可查看消息通知")
     limit = max(1, min(200, limit))
     return {"items": _config_notifications(conn, limit)}
+
+
+@app.get("/pilot/{rid}")
+def pilot_page(request: Request, rid: str, conn=Depends(get_conn)):
+    user = page_user(request, conn)
+    info = pilot.mine(conn, user["userid"])
+    if not info or info["id"] != rid:
+        raise AppError(403, "PILOT_BLOCKED", "该联调已结束或不在你的办理环节")
+    return render(request, "pilot.html", {**base_ctx(request, user, active="home"), "p":info})
+
+
+@app.post("/pilot/{rid}")
+def pilot_submit(request: Request, rid: str, verb: str=Form(...), conn=Depends(get_conn)):
+    user = api_user(request, conn)
+    if request.headers.get("origin", config.BASE_URL) != config.BASE_URL or request.headers.get("sec-fetch-site") == "cross-site":
+        raise AppError(403, "PILOT_BLOCKED", "请从联调页面提交")
+    pilot.action(conn, rid, user["userid"], verb)
+    return RedirectResponse("/", status_code=303, background=BackgroundTask(pilot.send_one, rid))

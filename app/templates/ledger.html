@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}督办台账{% endblock %}
+{% block title %}事项台账{% endblock %}
 {% block container_class %} container-wide{% endblock %}
 {% block content %}
 <form class="filter-bar ledger-filter" method="get" action="/ledger">
@@ -45,7 +45,7 @@
     <div class="filter-actions">
       <button class="btn btn-primary" type="submit">查询</button>
       <a class="btn btn-outline" href="/ledger">重置</a>
-      {% if user.can_create %}<a class="btn btn-primary" href="/tasks/new">新建督办</a>{% endif %}
+      {% if user.can_create %}<a class="btn btn-primary" href="/tasks/new">新建事项</a>{% endif %}
     </div>
   </div>
 </form>
@@ -98,6 +98,7 @@
           <td data-label="流程阶段"><span class="stage-tag stage-{{ it.stage }}">{{ it.stage_label }}</span></td>
           <td data-label="操作" class="cell-action">
             <a class="btn btn-sm {{ 'btn-primary' if it.my_action.primary else 'btn-outline' }}" href="{{ it.my_action.href }}">{{ it.my_action.label }}</a>
+            {% if not f_bucket %}{% with item=it %}{% include "_nudge.html" %}{% endwith %}{% endif %}
           </td>
         </tr>
         {% endfor %}
@@ -122,7 +123,7 @@
         {% else %}
         当前没有待指定经办人的事项。
         {% endif %}
-        也可<a class="text-link" href="/tasks/new">新建督办</a>。
+        也可<a class="text-link" href="/tasks/new">新建事项</a>。
       {% endif %}
     </p>
   </div>

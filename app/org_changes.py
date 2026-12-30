@@ -41,10 +41,15 @@ def reconcile(conn, previous, now):
         moved = (rev,dep) in old_leads and (rev,dep) not in leads
         target = wf.resolve_reviewer(conn,dep) if moved or not task["reviewer_active"] else None
         change = target and target["userid"] != worker and (target["userid"] != rev or tid in holds)
+        if change:
+            incoming = target["userid"]
+            if (not wf.final_reviewers(conn,dict(task, reviewer_id=incoming))
+                    or any(s["userid"] == incoming for s in signatures.participants(conn,tid))):
+                change = False
         lost = moved and not change and not (target and target["userid"] == rev)
         signs = signatures.participants(conn,tid)
-        stale = any((x["userid"],x["dept_id"]) not in leads or x["userid"] in next_cc
-                    or exec_dept in new.get(x["userid"],set()) for x in signs)
+        stale = any(not x["approved"] and ((x["userid"],x["dept_id"]) not in leads or x["userid"] in next_cc
+                    or exec_dept in new.get(x["userid"],set())) for x in signs)
         missing = (task["stage"] == "pending_assign"
                    and any(dep in deps and uid != rev for uid,deps in old.items())
                    and not wf.assignee_candidates(conn, dep, target["userid"] if change else rev))
@@ -74,7 +79,7 @@ def reconcile(conn, previous, now):
                 conn.execute("""UPDATE notifications SET status='cancelled',last_error='helper_changed'
                     WHERE task_id=? AND recipient_id=? AND kind='helper_notice' AND status IN ('pending','failed')""",(tid,uid))
         stage = task["stage"]
-        rollback = bool(signs and (stale or change or lost or invalid))
+        rollback = bool(signs and (stale or invalid))
         new_stage = "working" if rollback else stage
         if rollback or change or lost or missing or invalid:
             conn.execute("""UPDATE notifications SET status='cancelled',last_error='directory_changed'

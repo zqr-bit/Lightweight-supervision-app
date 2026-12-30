@@ -13,6 +13,9 @@
         <a class="seg-btn{{ ' active' if mode == 'close' }}" href="/tasks/{{ task.id }}/fill?mode=close">申请闭环</a>
       </div>
 
+      {% if mode == 'progress' and task.schedule and task.schedule.report_text %}
+      <p class="inline-info">{{ task.schedule.report_text }}</p>
+      {% endif %}
       {% if task.work_change %}
       <div class="inline-info" id="workChange">
         <strong>办理内容已调整</strong>
