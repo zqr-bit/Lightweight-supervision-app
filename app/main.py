@@ -567,6 +567,12 @@ def page_task_new(request: Request, conn=Depends(get_conn)):
                 "has_assignees": bool(workflow.assignee_candidates(conn, d["dept_id"], rv["userid"])),
                 "source_label": "部门负责人" if rv["source"] == "leader" else "指定审核人",
             }
+    office_id = None if pilot else workflow.group_office(depts)
+    if office_id:
+        rv = reviewer_json.get(str(office_id))
+        reviewer_json[str(workflow.DIGITAL_GROUP_ID)] = dict(rv, has_assignees=bool(
+            workflow.route_choices(conn, [])),source_label="综合办公室 · 指定经办部门") if rv else None
+        depts = depts + [dict(dept_id=workflow.DIGITAL_GROUP_ID,name=workflow.DIGITAL_GROUP,office_id=office_id)]
     samples = []
     if config.SAMPLES_DIR.exists():
         for p in sorted(config.SAMPLES_DIR.glob("*.txt")):
@@ -744,7 +750,7 @@ def _config_transfers(conn, user: dict) -> list[dict]:
     from . import signatures
     tasks = []
     for r in rows:
-        missing = r["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,r["owner_dept_id"],r["reviewer_id"])
+        missing = r["stage"] == "pending_assign" and not workflow.waiting_department(r) and not workflow.assignee_candidates(conn,r["owner_dept_id"],r["reviewer_id"])
         no_final = not workflow.final_reviewers(conn,dict(r))
         stale = signatures.unavailable(conn,r) if r["sign_pending"] else []
         need_reviewer = (not r["reviewer_active"] and r["stage"]!="final_review") or no_final

@@ -162,7 +162,8 @@
   var deptOptions = '<option value="">请选择主办部门</option>' + depts.map(function (d) {
     return '<option value="' + d.dept_id + '">' + DB.escapeHtml(d.name) + '</option>';
   }).join('');
-  var helperChips = depts.map(function (d) {
+  const officeOf = id => depts.find(d=>d.dept_id===Number(id))?.office_id || Number(id);
+  var helperChips = depts.filter(d=>!d.office_id).map(function (d) {
     return '<label class="chip"><input type="checkbox" data-helper="' + d.dept_id + '"><span>' + DB.escapeHtml(d.name + (pilot ? ' · '+(reviewerMap[d.dept_id]?.name || '缺负责人') : '')) + '</span></label>';
   }).join('');
 
@@ -325,7 +326,7 @@
     card.querySelector('[data-field="description"]').value = item.description || '';
     Array.prototype.forEach.call(card.querySelectorAll('[data-helper]'), function (cb) {
       var hid = Number(cb.getAttribute('data-helper'));
-      cb.checked = item.helper_dept_ids.indexOf(hid) >= 0 && hid !== Number(item.owner_dept_id);
+      cb.checked = item.helper_dept_ids.indexOf(hid) >= 0 && hid !== officeOf(item.owner_dept_id);
     });
     if (!item.original && !sourceFileId) {
       const optional = document.createElement('details');
@@ -371,7 +372,7 @@
       item.worker = select.value;
     }
     card.querySelectorAll('[data-helper]').forEach(function (cb) {
-      cb.disabled = Number(cb.dataset.helper) === item.owner_dept_id;
+      cb.disabled = Number(cb.dataset.helper) === officeOf(item.owner_dept_id);
     });
     var hint = card.querySelector('[data-role="reviewer"]');
     if (!hint) return;
@@ -381,6 +382,10 @@
       return;
     }
     var rv = reviewerMap[String(item.owner_dept_id)];
+    if (officeOf(item.owner_dept_id) !== Number(item.owner_dept_id)) {
+      hint.textContent = !rv ? '请核对综合办公室负责人及企微可见范围' : !rv.has_assignees ? '暂无具备办理条件的经办部门' : '综合办公室 · '+rv.name+' 指定经办部门，再由该部门负责人指定经办人。';
+      return;
+    }
     if (rv && !rv.has_assignees) {
       hint.classList.add('is-warn');
       hint.textContent = (pilot ? '负责人 · '+rv.name+'。' : '') + '{{ '请将本部门经办人加入企微可见范围，并保留独立复核人。' if live_mode else '暂无可指定经办人，请更换部门或联系管理员补充人员。' }}';
@@ -458,8 +463,8 @@
     if (!it.due_on) errors.due_on = '补充截止日期';
     else if (it.due_on < it.occurred_on) errors.due_on = '截止日期不能早于产生时间';
     if (!it.owner_dept_id) errors.owner_dept_id = '选择主办部门';
-    else if (!reviewerMap[it.owner_dept_id]) errors.owner_dept_id = '主办部门缺少负责人';
-    else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = '暂无可指定经办人';
+    else if (!reviewerMap[it.owner_dept_id]) errors.owner_dept_id = officeOf(it.owner_dept_id)!==it.owner_dept_id ? '综合办公室缺少可办理的负责人' : '主办部门缺少负责人';
+    else if (!reviewerMap[it.owner_dept_id].has_assignees) errors.owner_dept_id = officeOf(it.owner_dept_id)!==it.owner_dept_id ? '暂无可指定的经办部门' : '暂无可指定经办人';
     if (pilot && !errors.owner_dept_id && !reviewerMap[it.owner_dept_id].members.some(m=>m.id===it.worker))
       errors.worker='请选择本部门在职经办人';
     const checking=helperChecks.get(it);
@@ -490,7 +495,7 @@
     conflict.hidden = !errors.helperConflict;
     if (!conflict.hidden) {
       const matched = it.matchedHelpers || [];
-      const overlap = matched.includes(it.owner_dept_id);
+      const overlap = matched.includes(officeOf(it.owner_dept_id));
       conflict.querySelector('[data-role=comparison]').textContent =
         '描述识别　' + helperLabel(matched) + '\n当前勾选　' + helperLabel(it.helper_dept_ids) +
         (overlap ? '\n主办和协办不能相同，请修改描述或保留当前选择。' : '');
@@ -1105,9 +1110,9 @@
         item.helperResolution=null;
         if (pilot && item.owner_dept_id !== Number(t.value)) item.worker = "";
         item.owner_dept_id = t.value ? Number(t.value) : null;
-        item.helper_dept_ids = item.helper_dept_ids.filter(id => id !== item.owner_dept_id);
+        item.helper_dept_ids = item.helper_dept_ids.filter(id => id !== officeOf(item.owner_dept_id));
         card.querySelectorAll('[data-helper]').forEach(cb => {
-          if (Number(cb.dataset.helper) === item.owner_dept_id) cb.checked = false;
+          if (Number(cb.dataset.helper) === officeOf(item.owner_dept_id)) cb.checked = false;
         });
         updateCardReviewer(card,item);
       } else if (field === 'type_id') item.type_id = t.value ? Number(t.value) : null;

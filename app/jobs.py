@@ -53,7 +53,7 @@ def _current_slot(conn, task, rule, now):
         slot=_latest_slot(rule,start,now)
     if not slot or _confirmation_covered(conn,task,slot,now):
         return None
-    if task["stage"]=="pending_assign" and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
+    if task["stage"]=="pending_assign" and not workflow.waiting_department(task) and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
         return None
     if now.date()>date.fromisoformat(task["due_on"]):
         return None
@@ -94,7 +94,7 @@ def _regular_recipients(task: dict, admin_ids: list[str]) -> list[str]:
 def _regular_line(task: dict) -> str:
     stage = task["stage"]
     if stage == "pending_assign":
-        return "请尽快指定经办人，推进事项落实。"
+        return "请综合办公室指定经办部门。" if workflow.waiting_department(task) else "请尽快指定经办人，推进事项落实。"
     if stage == "working":
         return "请按期填报工作进展。"
     if stage == "progress_review":
@@ -270,7 +270,7 @@ def _current_reminder(conn, n, task, now):
     if rid not in expected or (rid == task["reviewer_id"] and not task["reviewer_active"]) or (
             rid == task["assignee_id"] and not task["assignee_active"]):
         return False
-    if task["stage"] == "pending_assign" and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
+    if task["stage"] == "pending_assign" and not workflow.waiting_department(task) and not workflow.assignee_candidates(conn,task["owner_dept_id"],task["reviewer_id"]):
         return False
     key = n["dedup_key"] or ""
     if not key.startswith("rem:"):
@@ -407,6 +407,8 @@ def _refresh_event(conn, n, task):
             previous = target["content"].splitlines()
             if len(previous)==4 and workflow._msg(task,previous[1],link)==target["content"]:
                 return True
+    if workflow.waiting_department(task):
+        line = "数智化工作组事项，请综合办公室指定经办部门。"
     _refresh_content(conn,target,task,line,link)
     return target is n
 

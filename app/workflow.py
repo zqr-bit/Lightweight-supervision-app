@@ -58,6 +58,7 @@ ACTION_LABELS = {
     "end_unavailable_sign": "终止失效签批",
     "directory_change": "通讯录调整",
     "create": "建单派发",
+    "route_dept": "指定经办部门",
     "assign": "指定经办人",
     "report": "填报进度",
     "confirm_progress": "确认进度",
@@ -429,6 +430,43 @@ def resolve_reviewer(conn, dept_id: int) -> dict | None:
     return None
 
 
+DIGITAL_GROUP_ID = -46  # Only a form choice, never a department foreign key.
+DIGITAL_GROUP = "数智化工作组"
+OFFICE_NAMES = ("党委办公室（综合办公室）", "综合办公室")
+GROUP_MEMBERS = OFFICE_NAMES + ("数字科技部","风险管理部","财务管理部","战略经营部","人力资源部","党委组织部（人力资源部）")
+
+
+def group_office(depts):
+    offices = [d["dept_id"] for d in depts if d["name"] in OFFICE_NAMES]
+    return offices[0] if len(offices) == 1 else None
+
+
+def route_choices(conn, helpers):
+    choices = []
+    for d in dept_options(conn):
+        did = d["dept_id"]
+        if did in helpers:
+            continue
+        rv = resolve_reviewer(conn,did)
+        if not rv:
+            continue
+        ctx = user_context(conn,rv["userid"])
+        if not ctx or (ctx["is_exec"] and not ctx["is_admin"]):
+            continue
+        if not assignee_candidates(conn,did,rv["userid"]):
+            continue
+        choices.append(dict(d, reviewer=rv["userid"], reviewer_name=rv["name"]))
+    return sorted(choices,key=lambda d: d["name"] not in GROUP_MEMBERS)
+
+
+def waiting_department(task):
+    return task["stage"] == "pending_assign" and "group_office_id" in task.keys() and bool(task["group_office_id"]) and not task["routed_at"]
+
+
+def stage_name(task):
+    return "待指定经办部门" if waiting_department(task) else STAGE_LABELS[task["stage"]]
+
+
 def dept_reviewer_map(conn) -> dict[int, dict | None]:
     out: dict[int, dict | None] = {}
     for d in dept_options(conn):
@@ -655,7 +693,7 @@ def _actor_role_ok(user: dict, task: dict, action: str) -> bool:
     if action == "reject" and task["id"] in user.get("sign_task_ids",[]):
         return True
     is_admin = user["is_admin"]
-    if action == "assign":
+    if action in ("assign","route_dept"):
         return is_rev
     if action in ("report", "submit_close"):
         return task["assignee_id"] == uid and bool(task.get("assignee_active",1))
@@ -675,6 +713,7 @@ def _actor_role_ok(user: dict, task: dict, action: str) -> bool:
 
 
 ROLE_FORBIDDEN_MSG = {
+    "route_dept": "仅当前工作组办公室负责人可指定经办部门",
     "assign": "仅主办部门负责人可指定经办人",
     "report": "仅经办人可填报进度",
     "submit_close": "仅经办人可申请闭环",
@@ -701,7 +740,7 @@ def allowed_actions(conn, user: dict, task: dict) -> list[str]:
         return ["sign","reject"]
     if task["reviewer_id"] == user["userid"] and task.get("reviewer_active",1):
         if stage == "pending_assign":
-            out.append("assign")
+            out.append("route_dept" if waiting_department(task) else "assign")
         elif stage == "progress_review":
             out += ["confirm_progress", "reject"]
         elif stage == "dept_review":
@@ -746,10 +785,13 @@ def can_nudge(user, task):
 def nudge_unavailable(conn, task, rid):
     if not rid or rid != nudge_target(task):
         return "当前无法催办"
-    if task["stage"] == "pending_assign" and not assignee_candidates(conn, task["owner_dept_id"], rid):
+    if waiting_department(task):
+        if not route_choices(conn, get_helper_dept_ids(conn, task["id"])):
+            return "暂无可指定的经办部门"
+    elif task["stage"] == "pending_assign" and not assignee_candidates(conn, task["owner_dept_id"], rid):
         return "暂无可指派人员"
     recipient = user_context(conn, rid)
-    if not recipient or _NUDGE_ACTION[task["stage"]] not in allowed_actions(conn, recipient, task):
+    if not recipient or ("route_dept" if waiting_department(task) else _NUDGE_ACTION[task["stage"]]) not in allowed_actions(conn, recipient, task):
         return "当前人员无法办理，请先核对人员交接"
     return None
 
@@ -775,7 +817,7 @@ def prepare_nudges(conn, items):
 def nudge_round(conn, tid):
     # A return to the same stage starts a new turn. Deadline edits do not.
     row = conn.execute("""SELECT MAX(id) AS eid FROM events WHERE task_id=?
-        AND (from_stage<>to_stage OR action IN ('transfer','reassign_reviewer','reject'))""",
+        AND (from_stage<>to_stage OR action IN ('transfer','reassign_reviewer','reject','route_dept'))""",
         (tid,)).fetchone()
     return max(row["eid"] or 0, rounds.boundary(conn, tid))
 
@@ -815,7 +857,7 @@ def nudge(conn, task_id, uid, version, now=None):
                 message = f"上次发送 {sent:%H:%M:%S}，{retry:%H:%M:%S} 后可再次催办"
             return {"queued": False, "message": message}
         link = notification_link(conn, task, rid, "manual_nudge")
-        content = _msg(task, f"【催办】{user['name']}提醒您及时处理。当前环节：{STAGE_LABELS[task['stage']]}。", link)
+        content = _msg(task, f"【催办】{user['name']}提醒您及时处理。当前环节：{stage_name(task)}。", link)
         if not enqueue_notification(conn, task_id=task_id, recipient_id=rid, kind="manual_nudge",
                                     content=content, link=link, dedup_key=f"{prefix}{turn}:{uuid4().hex}", now=now):
             raise AppError(409, "NUDGE_BLOCKED", "接收账号不可用，请核对账号权限")
@@ -839,7 +881,7 @@ REVIEWER_VALID = """NOT EXISTS (SELECT 1 FROM reviewer_holds rh WHERE rh.task_id
     OR EXISTS (SELECT 1 FROM roles rr WHERE rr.userid=t.reviewer_id AND rr.role='reviewer'
         AND rr.scope_dept_id=t.owner_dept_id))"""
 _TASK_SELECT = f"""
-SELECT t.*, tt.name AS type_name, COALESCE(ts.rule_json,tt.reminder_json) AS type_reminder_json,
+SELECT t.*, gr.office_id AS group_office_id, gr.routed_at, tt.name AS type_name, COALESCE(ts.rule_json,tt.reminder_json) AS type_reminder_json,
        ts.source AS schedule_source,ts.anchor_at AS schedule_start,ts.effective_at AS schedule_effective,
        CASE WHEN t.stage IN ('final_review','closed') THEN (
          SELECT e.actor_id FROM events e WHERE e.task_id=t.id AND e.action='approve_dept'
@@ -852,6 +894,7 @@ SELECT t.*, tt.name AS type_name, COALESCE(ts.rule_json,tt.reminder_json) AS typ
        au.name AS assignee_name, CASE WHEN au.active=1 AND {ASSIGNEE_VALID} THEN 1 ELSE 0 END AS assignee_active,
        (SELECT COUNT(*) FROM task_signers sg WHERE sg.task_id=t.id AND sg.approved=0) AS sign_pending
 FROM tasks t
+LEFT JOIN digital_routes gr ON gr.task_id=t.id
 JOIN task_types tt ON tt.id = t.type_id
 LEFT JOIN task_schedules ts ON ts.task_id=t.id
 JOIN departments d ON d.dept_id = t.owner_dept_id
@@ -1021,6 +1064,8 @@ def primary_action(user: dict, task: dict, allowed: list[str], pending_reject: d
     tid = task["id"]
     if "sign" in allowed:
         return {"action":"sign","label":"待我签批","href":f"/tasks/{tid}/review","primary":True}
+    if "route_dept" in allowed:
+        return {"action":"route_dept","label":"指定经办部门","href":f"/tasks/{tid}#action","primary":True}
     if "assign" in allowed:
         return {"action": "assign", "label": "指定经办人", "href": f"/tasks/{tid}#action", "primary": True}
     if "report" in allowed:
@@ -1045,7 +1090,7 @@ def decorate_task(task: dict, helpers: list[dict], last_event: dict | None, user
     t["helper_dept_ids"] = [h["dept_id"] for h in helpers]
     t["helper_names"] = "、".join(h["name"] for h in helpers)
     t.update(deadline_info(task, today))
-    t["stage_label"] = STAGE_LABELS[task["stage"]]
+    t["stage_label"] = stage_name(task)
     allowed = allowed_actions(None, user, task)
     t["can_nudge"] = can_nudge(user, task)
     t["allowed_actions"] = allowed
@@ -1139,6 +1184,7 @@ def get_task_detail(conn, user: dict, task_id: int, today: date | None = None) -
         assignees = assignee_candidates(conn, task["owner_dept_id"],task["reviewer_id"])
     from . import signatures
     t["assignees"] = assignees
+    t["route_choices"] = route_choices(conn,t["helper_dept_ids"]) if "route_dept" in t["allowed_actions"] else []
     t["signers"] = signatures.participants(conn,task_id)
     t["sign_options"] = []
     if {"approve_dept","approve_final"} & set(t["allowed_actions"]):
@@ -1449,8 +1495,10 @@ def _notify_for_event(conn, task_id: int, event_id: int, action: str, actor_name
         enqueue_notification(conn, task_id=task_id, recipient_id=recipient, kind=kind,
                              content=_msg(task, line, link), link=link, dedup_key=dedup, now=now)
 
-    if action == "create":
-        send(task["reviewer_id"], "assign_todo", "新事项已派发，请指定经办人。")
+    if action == "route_dept":
+        send(task["reviewer_id"], "assign_todo", "数智化工作组已指定贵部门办理，请指定经办人。")
+    elif action == "create":
+        send(task["reviewer_id"], "assign_todo", "数智化工作组新事项，请综合办公室指定经办部门。" if waiting_department(task) else "新事项已派发，请指定经办人。")
         notified = {task["reviewer_id"]}
         for hid in get_helper_dept_ids(conn, task_id):
             for member in helper_recipients(conn, hid):
@@ -1602,6 +1650,11 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
         owner_dept_id = int(data.get("owner_dept_id"))
     except (TypeError, ValueError):
         raise AppError(422, "VALIDATION_ERROR", "请选择主办部门")
+    group = owner_dept_id == DIGITAL_GROUP_ID
+    if group:
+        owner_dept_id = group_office(dept_options(conn))
+        if not owner_dept_id:
+            raise AppError(422,"NO_OFFICE","未匹配到唯一的综合办公室，请核对组织名册")
     owner = conn.execute("SELECT * FROM departments WHERE dept_id = ? AND active = 1", (owner_dept_id,)).fetchone()
     if not owner or owner_dept_id == ROOT_DEPT_ID:
         raise AppError(422, "VALIDATION_ERROR", "主办部门不存在或不可选")
@@ -1615,7 +1668,13 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
             f"主办部门「{owner['name']}」未设置唯一的部门负责人，无法派发",
         )
 
-    if not assignee_candidates(conn, owner_dept_id, reviewer["userid"]):
+    if group:
+        ctx = user_context(conn,reviewer["userid"])
+        if not ctx or (ctx["is_exec"] and not ctx["is_admin"]):
+            raise AppError(422,"NO_OFFICE","综合办公室负责人当前无法办理")
+        if not route_choices(conn,helper_ids):
+            raise AppError(422,"NO_ROUTE","暂无可指定的经办部门，请核对企微可见范围和责任人员")
+    elif not assignee_candidates(conn, owner_dept_id, reviewer["userid"]):
         raise AppError(422, "NO_ASSIGNEE", f"主办部门「{owner['name']}」暂无可指定经办人，请先补充人员或更换部门")
     unresolved = data.get("unmatched_helpers") or []
     if not isinstance(unresolved,list) or len(unresolved)>50 or any(
@@ -1664,7 +1723,7 @@ def _prepare_new_task(conn, data: dict, actor: dict) -> dict:
         "title": title, "description": description, "source": source,
         "occurred_on": occurred_on, "due_on": due_on, "type_id": type_id,
         "source_file_id": source_file_id, "owner_dept_id": owner_dept_id,
-        "owner_name": owner["name"], "helper_ids": helper_ids, "reviewer": reviewer,
+        "group": group, "owner_name": owner["name"], "helper_ids": helper_ids, "reviewer": reviewer,
     }
 
 
@@ -1682,10 +1741,14 @@ def _insert_new_task(conn, actor_id: str, actor_name: str, v: dict, now: datetim
          v["reviewer"]["userid"], actor_id, to_iso(now)),
     )
     task_id = int(cur.fetchone()["id"])
+    if v.get("group"):
+        conn.execute("INSERT INTO digital_routes(task_id,office_id) VALUES (?,?)",(task_id,v["owner_dept_id"]))
     schedules.freeze(conn,task_id,v["schedule"],v["schedule_source"],now)
     for hid in v["helper_ids"]:
         conn.execute("INSERT INTO task_helpers (task_id, dept_id) VALUES (?, ?)", (task_id, hid))
     ev_note = f"建单并派发至{v['owner_name']}，审核人：{v['reviewer']['name']}"
+    if v.get("group"):
+        ev_note = "数智化工作组 · 综合办公室承接，待指定经办部门。" + ev_note
     ev_note += v["helper_note"]
     event_id = _insert_event(conn, task_id, "create", actor_id, ev_note, None, "pending_assign", now)
     if notify:
@@ -1813,7 +1876,8 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
 
         # 2) 阶段
         stage_ok = {
-            "assign": stage == "pending_assign",
+            "route_dept": waiting_department(task),
+            "assign": stage == "pending_assign" and not waiting_department(task),
             "report": stage == "working",
             "confirm_progress": stage == "progress_review",
             "submit_close": stage == "working",
@@ -1856,7 +1920,17 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
         ev_note = ""
         link_files: list[int] = []
         new_assignee_name = None
-        if action == "assign":
+        if action == "route_dept":
+            did = payload.get("handling_dept_id")
+            if type(did) is not int or assignee_id or reviewer_id:
+                raise AppError(422,"INVALID_ROUTE","本环节只需选择经办部门")
+            target = next((d for d in route_choices(conn,get_helper_dept_ids(conn,task_id))
+                           if d["dept_id"] == did),None)
+            if not target:
+                raise AppError(422,"INVALID_ROUTE","请选非协办、具备负责人和可指派人员的经办部门")
+            updates.update(owner_dept_id=did,reviewer_id=target["reviewer"])
+            ev_note = f"综合办公室指定{target['name']}办理，待{target['reviewer_name']}指定经办人"
+        elif action == "assign":
             if not assignee_id or not isinstance(assignee_id, str):
                 raise AppError(422, "VALIDATION_ERROR", "请选择经办人")
             target = get_user(conn, assignee_id)
@@ -1979,6 +2053,8 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 if owner_dept_id != task["owner_dept_id"]:
                     if stage not in ("pending_assign", "working"):
                         raise AppError(409, "STAGE_CONFLICT", "审核中不能变更主办部门，请先由当前审核人退回。")
+                    if waiting_department(task):
+                        raise AppError(409,"OFFICE_REQUIRED","请由工作组办公室指定经办部门")
                     owner_changed = True
                     updates["owner_dept_id"] = owner_dept_id
                     changes.append("主办部门")
@@ -2092,7 +2168,7 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
                 raise AppError(409,"NO_FINAL_REVIEWER","变更后没有独立复核人，请更换人选或补充管理员")
             members = assignee_candidates(conn, updates.get("owner_dept_id",task["owner_dept_id"]),
                                            updates.get("reviewer_id",task["reviewer_id"]))
-            if not members and new_stage == "pending_assign":
+            if not members and new_stage == "pending_assign" and not waiting_department(task):
                 raise AppError(422, "NO_ASSIGNEE", "主办部门暂无可指定经办人")
             if "assignee_id" in updates and not any(m["userid"] == next_worker for m in members):
                 raise AppError(422, "INVALID_ASSIGNEE", "所选成员不能办理该事项")
@@ -2137,6 +2213,11 @@ def apply_action(conn, task_id: int, actor_id: str, *, action: str, version,
             vals.append(v)
         vals.append(task_id)
         snapshot_task(conn, task, now)
+        if action == "route_dept":
+            conn.execute("UPDATE digital_routes SET routed_at=? WHERE task_id=?",(to_iso(now),task_id))
+            conn.execute("""UPDATE notifications SET status='cancelled',last_error='department_selected',
+                          dedup_key=dedup_key || ':prior:' || id WHERE task_id=? AND status IN ('pending','failed')
+                          AND kind NOT IN ('helper_notice','helper_removed')""",(task_id,))
         if new_stage in TERMINAL_STAGES:
             conn.execute("DELETE FROM editor_drafts WHERE draft_key IN (?,?)",
                          (f"fill-{task_id}-close",f"fill-{task_id}-progress"))
@@ -2326,7 +2407,7 @@ def home_data(conn, user: dict, *, today: date | None = None, type_id: int | Non
         elif d["stage"] in TERMINAL_STAGES:
             closed_all.append(d)
         elif any(a in d["allowed_actions"] for a in
-                 ("assign", "report", "submit_close", "confirm_progress", "approve_dept", "approve_final","sign")):
+                 ("route_dept", "assign", "report", "submit_close", "confirm_progress", "approve_dept", "approve_final","sign")):
             todo_all.append(d)
         else:
             related_all.append(d)

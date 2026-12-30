@@ -15,6 +15,10 @@ def test_responsibility_units(conn):
         assert row["owner_dept_id"] is None and row["owner_unit"]==minutes.COMPUTE_COMPANY
         assert set(row["owner_options"])==set(range(700004,700008))
     row=item("数智化工作组")
+    from app import workflow
+    assert row["owner_dept_id"] == workflow.DIGITAL_GROUP_ID
+    conn.execute("UPDATE departments SET active=0 WHERE dept_id=700003")
+    row=item("数智化工作组")
     assert row["owner_dept_id"] is None and "党委办公室" in row["review_hints"][0]
     conn.execute("INSERT INTO departments(dept_id,name) VALUES (?,?)",(700008,units[0]))
     assert item("供应链子公司")["owner_dept_id"] is None

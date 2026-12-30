@@ -237,3 +237,9 @@ CREATE TABLE IF NOT EXISTS pilot_runs (
     reason TEXT, after_json TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS pilot_single ON pilot_runs ((1)) WHERE closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS digital_routes (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    office_id INTEGER NOT NULL REFERENCES departments(dept_id),
+    routed_at TEXT
+);

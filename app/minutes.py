@@ -626,6 +626,11 @@ def extract_text_candidates(conn, filename: str, text: str) -> list[dict]:
         has_assignment = bool(owner_name or _ASSIGN_RE.search(body))
         if not hits and not has_action and not has_assignment:
             continue
+        from . import workflow
+        if owner_name == workflow.DIGITAL_GROUP and workflow.group_office(dept_by_id.values()) and (
+                config.MDM_LIVE or config.MDM_PILOTS is None):
+            owner_id = workflow.DIGITAL_GROUP_ID
+            dept_by_id[owner_id] = {"name":workflow.DIGITAL_GROUP}
         helper_ids = analysis["matched_helpers"]
         type_id, type_name = suggest_type(body, source_name, type_ids)
         type_name = type_names.get(type_id,type_name)

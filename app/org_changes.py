@@ -50,7 +50,7 @@ def reconcile(conn, previous, now):
         signs = signatures.participants(conn,tid)
         stale = any(not x["approved"] and ((x["userid"],x["dept_id"]) not in leads or x["userid"] in next_cc
                     or exec_dept in new.get(x["userid"],set())) for x in signs)
-        missing = (task["stage"] == "pending_assign"
+        missing = (task["stage"] == "pending_assign" and not wf.waiting_department(task)
                    and any(dep in deps and uid != rev for uid,deps in old.items())
                    and not wf.assignee_candidates(conn, dep, target["userid"] if change else rev))
         if not (invalid or change or lost or stale or missing or prev_cc != next_cc):

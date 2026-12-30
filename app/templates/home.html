@@ -81,7 +81,7 @@
           <div class="task-stamp"><span>{{ it.type_name }}</span> {{ it.code }} <span class="due-state {{ it.deadline_class }}">{{ it.deadline_text }}</span></div>
           <a class="todo-title" href="/tasks/{{ it.id }}">{{ it.title }}</a>
           <div class="todo-meta">
-            {{ it.owner_dept_name }} · {{ it.assignee_name or '待指定经办人' }}{% if it.helper_names %} · 协办 {{ it.helper_names }}{% endif %}
+            {{ it.owner_dept_name }} · {{ '数智化工作组 · 待指定经办部门' if it.group_office_id and not it.routed_at else (it.assignee_name or '待指定经办人') }}{% if it.helper_names %} · 协办 {{ it.helper_names }}{% endif %}
           </div>
           {% if it.reject_pending and it.latest_reject_note %}
           <div class="todo-reject">退回原因：{{ it.latest_reject_note }}</div>

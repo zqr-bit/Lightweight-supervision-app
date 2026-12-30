@@ -14,7 +14,8 @@
         <dl class="meta-grid">
           <div><dt>编号</dt><dd>{{ t.code }}</dd></div>
           <div><dt>类型</dt><dd>{{ t.type_name }}</dd></div>
-          <div><dt>主办部门</dt><dd>{{ t.owner_dept_name }}</dd></div>
+          {% if t.group_office_id %}<div><dt>主办工作组</dt><dd>数智化工作组</dd></div>{% endif %}
+          <div><dt>{{ ('经办部门' if t.routed_at else '承接办公室') if t.group_office_id else '主办部门' }}</dt><dd>{{ t.owner_dept_name }}</dd></div>
           <div><dt>协办部门</dt><dd>{{ t.helper_names or '—' }}</dd></div>
           <div><dt>经办人</dt><dd>{{ t.assignee_name or '待指定' }}{% if t.assignee_id and not t.assignee_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
           <div><dt>部门负责人</dt><dd>{{ t.reviewer_name }}{% if not t.reviewer_active %} <span class="tag tag-warn">已停用</span>{% endif %}</dd></div>
@@ -106,11 +107,25 @@
         {% with item=t %}{% include "_nudge.html" %}{% endwith %}
         {% set acts = t.allowed_actions %}
 
-        {% if t.stage == 'pending_assign' and 'assign' not in acts and acts and not t.nudge_reason %}
-        <p class="action-lead muted">已派发给主办部门负责人 {{ t.reviewer_name }}，等待其指定经办人。</p>
+        {% if t.stage == 'pending_assign' and 'assign' not in acts and 'route_dept' not in acts and acts and not t.nudge_reason %}
+        <p class="action-lead muted">已派发给主办部门负责人 {{ t.reviewer_name }}，等待其{{ '指定经办部门' if t.group_office_id and not t.routed_at else '指定经办人' }}。</p>
         {% endif %}
 
-        {% if 'assign' in acts and not t.assignees %}
+        {% if 'route_dept' in acts %}
+        <div class="action-block">
+          <p class="action-lead"><strong>数智化工作组 · 指定经办部门</strong><br>选定后，由该部门负责人指定本部门经办人并审核。</p>
+          {% if t.route_choices %}
+          <label class="field"><span>经办部门</span>
+            <select class="select" id="routeDept">
+              <option value="">请选择经办部门</option>
+              {% for d in t.route_choices %}<option value="{{ d.dept_id }}">{{ d.name }} · {{ d.reviewer_name }}</option>{% endfor %}
+            </select>
+          </label>
+          <small class="muted">仅列出已有负责人和可指派人员的部门，协办部门仅知会。</small>
+          <button type="button" class="btn btn-primary btn-block" id="routeBtn">指定经办部门</button>
+          {% else %}<p class="inline-warn">暂无可指定的经办部门，请联系管理员核对企微可见范围和部门人员。</p>{% endif %}
+        </div>
+        {% elif 'assign' in acts and not t.assignees %}
         <p class="inline-warn">主办部门暂无可指定经办人。请联系管理员补充人员或更正主办部门。</p>
         {% elif 'assign' in acts %}
         <div class="action-block">
@@ -187,9 +202,9 @@
         </details>
         {% endif %}
         <details class="reject-box" id="amendBox">
-          {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
+          {% set owner_locked = (t.group_office_id and not t.routed_at) or t.stage not in ('pending_assign', 'working') %}
           <summary>{{ '调整截止日期' if owner_locked else '更正事项信息 · 调整截止日期' }}</summary>
-          {% if owner_locked %}<p class="form-hint">审核中仅可改期。更换事项或经办人，请先退回并重新提报。</p>{% endif %}
+          {% if owner_locked %}<p class="form-hint">{% if t.group_office_id and not t.routed_at %}请先由综合办公室指定经办部门。{% else %}审核中仅可改期。更换事项或经办人，请先退回并重新提报。{% endif %}</p>{% endif %}
           <p class="form-hint">改期后按新日期提醒和统计，原日期与改期原因保留在办理记录中。</p>
           <label class="field"><span>标题</span><input class="input" id="amendTitle"{% if owner_locked %} disabled{% endif %} maxlength="120" value="{{ t.title }}"></label>
           <div id="titleImpact" class="inline-info" hidden>
@@ -198,8 +213,8 @@
           </div>
           <label class="field"><span>截止日期</span><input class="input" type="date" id="amendDue" value="{{ t.due_on }}"></label>
           <label class="field">
-            {% set owner_locked = t.stage not in ('pending_assign', 'working') %}
-            <span>主办部门{% if owner_locked %}（审核中，变更部门请先退回）{% endif %}</span>
+            {% set owner_locked = (t.group_office_id and not t.routed_at) or t.stage not in ('pending_assign', 'working') %}
+            <span>主办部门{% if owner_locked %}（暂不可变更）{% endif %}</span>
             <select class="select" id="amendOwner"{% if owner_locked %} disabled{% endif %}>
               {% for d in depts %}<option value="{{ d.dept_id }}"{{ ' selected' if d.dept_id == t.owner_dept_id }}>{{ d.name }}</option>{% endfor %}
             </select>
@@ -235,7 +250,7 @@
         <p class="action-lead muted">
           {% if t.stage == 'closed' %}事项已复核通过并销号，无需进一步操作。
           {% elif t.stage == 'cancelled' %}事项已作废，无需进一步操作。
-          {% elif t.stage == 'pending_assign' %}等待主办部门负责人 {{ t.reviewer_name }} 指定经办人。
+          {% elif t.stage == 'pending_assign' %}等待 {{ t.reviewer_name }} {{ '指定经办部门' if t.group_office_id and not t.routed_at else '指定经办人' }}。
           {% elif t.stage in ('progress_review', 'dept_review') %}等待审核人处理。
           {% elif t.stage == 'final_review' %}等待战略经营部复核销号。
           {% elif user.is_exec %}当前身份为只读查看，不参与具体办理。
@@ -287,7 +302,7 @@
     DB.setBusy(btn, true);
     try {
       await DB.api('POST', '/api/v1/tasks/' + taskId + '/actions', Object.assign({ version: version }, payload));
-      DB.go('/tasks/' + taskId, okMsg);
+      DB.go(payload.action === 'route_dept' ? '/' : '/tasks/' + taskId, okMsg);
     } catch (e) {
       DB.setBusy(btn, false);
       var extra = (e.code === 'VERSION_CONFLICT' || e.code === 'STAGE_CONFLICT') ? '（事项状态已变化，请刷新页面后重试）' : '';
@@ -295,6 +310,12 @@
     }
   }
 
+  const routeBtn = document.getElementById('routeBtn');
+  if (routeBtn) routeBtn.addEventListener('click', function () {
+    const select = document.getElementById('routeDept');
+    if (!select.value) { DB.showError(errEl, '请选择经办部门'); select.focus(); return; }
+    run(routeBtn, {action:'route_dept', handling_dept_id:Number(select.value)}, '已指定经办部门，等待负责人指派');
+  });
   var assignBtn = document.getElementById('assignBtn');
   if (assignBtn) assignBtn.addEventListener('click', async function () {
     const select = document.getElementById('assignSelect');
